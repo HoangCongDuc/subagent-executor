@@ -1,0 +1,421 @@
+# subagent-executor: design
+
+`subagent-executor` is a small tool that lets an orchestrator agent delegate work to executor agents.
+The orchestrator and the executors talk through `subagent-executor`, and we control all of that logic.
+
+## Goal and requirements
+
+The built-in subagent feature of Claude Code is hard to inspect.
+`subagent-executor` replaces it with a design that we write and control.
+
+- R1. Basic features: `subagent-executor` uses mostly basic features, and it depends little on any harness. We accept the loss of some features, such as fork subagents.
+- R2. Interactive executors: an executor can ask the orchestrator questions during its task. So the executor gets the orchestrator's context, and the orchestrator does not need to write every detail into the brief.
+- R3. Fewer repeated answers: the orchestrator should rarely write the same answer twice in one session.
+- R4. Default agents: the tool can use the agents that Claude Code already has. This requirement has a lower priority.
+
+Roles:
+
+- The orchestrator can run in any harness.
+- In v1, the executors run Claude Code through the Agent SDK, because the only backend is `claude` (P1).
+- The executor never knows who or what the orchestrator is. Executor-facing text names only the role "orchestrator", never a harness, a session, or a person.
+
+## P1. Form
+
+`subagent-executor` has three parts: a neutral core, backends, and adapters.
+The shorthand `subex` is the same program, installed under a second command name.
+The examples below use `subex`.
+
+- Core, backend-neutral:
+  - a Python CLI, `subagent-executor` (shorthand `subex`);
+  - the state folder, the question log, and the executor states;
+  - three prompt files:
+    - `protocol.md`: the instructions for the orchestrator.
+    - `executor-protocol.md`: the core protocol rules for executors (when to ask, the QUESTION and REPORT format, the log path rule, the context line, the scratch rule). The tool ships it, and the user does not edit it.
+    - `executor.md`: the user's own instructions for executors. The tool ships a default copy, and `~/.config/subagent-executor/executor.md` replaces it when that file exists.
+- Backends, one module per backend, for example `subagent_executor/backends/claude/`. A backend holds everything that is specific to one executor harness:
+  - the runner;
+  - the permissions;
+  - the agent import;
+  - the helper command `subagent-executor-<backend>-helper` and its agent file (P6.3). For the `claude` backend, these are `subagent-executor-claude-helper` and `backends/claude/agents/helper.md`, in Claude Code agent format.
+- Adapters, thin and optional, one per orchestrator harness. The Claude Code adapter is a plugin that holds only a skill. The skill points to `protocol.md`.
+
+`subex spawn` takes `--backend <name>`.
+In v1 the only backend is `claude`, and it is the default.
+A future Codex backend would add `backends/codex/` and the helper `subagent-executor-codex-helper`.
+
+Why one command and not one tool per backend: one orchestrator session can mix executors from different backends.
+They share one state folder and one question log, so P3 works across backends.
+
+Cost: v1 keeps a clear boundary between core and backend, but it builds only one backend.
+It adds no abstraction beyond that boundary.
+
+The orchestrator needs only two capabilities:
+
+1. A shell tool.
+2. A way to wait for a command: either a background command that notifies on exit, or a plain foreground run.
+
+Why a CLI and not an MCP server: every harness has a shell, the state stays in plain files that the user can read, and the user can run the same commands by hand.
+
+## P2. Interaction protocol
+
+### P2.1 One call runs one turn
+
+`subex spawn` and `subex send` each run one executor turn.
+The call exits when the turn ends, and it prints the result of that turn.
+The one exception is `subex send` in steer mode (P2.7), which returns at once.
+
+- In Claude Code, the orchestrator runs the call in the background. When the call exits, the harness wakes the orchestrator with the output.
+- In a harness without background commands, the orchestrator runs the call in the foreground. The call blocks, but it works.
+
+Why: there is no separate wait command, so the orchestrator cannot forget to wait and leave an executor stuck.
+
+### P2.2 Turn results
+
+Each turn ends with exactly one result:
+
+- QUESTION: the executor needs an answer before it can continue.
+- REPORT: the executor finished its task.
+- ERROR: the runner failed, for example a crash or the turn limit. `subagent-executor` writes this result, not the executor.
+- STOPPED: the orchestrator ran `subex stop` (P2.8). `subagent-executor` writes this result, not the executor.
+
+The session stays resumable after a REPORT, a STOPPED, or an ERROR, so a follow-up goes to the same executor with its context.
+
+### P2.3 Question format
+
+A question has four fields:
+
+1. question
+2. context: what the executor did and found, with `file:line`
+3. options
+4. recommended default
+
+Why: in most cases the orchestrator can answer "use your default", so it reads less.
+
+One turn may hold several questions, which saves round trips.
+Each question gets its own log id (P3.1).
+
+### P2.4 When an executor asks
+
+The executor asks only in three cases:
+
+- The facts contradict the brief.
+- The next step needs a decision that the brief does not cover.
+- The next step cannot be undone.
+
+In all other cases, the executor continues and lists its assumptions in the report.
+
+Why: every question costs orchestrator context.
+
+### P2.5 Executor states
+
+An executor moves through these states:
+
+```
+running -> asking -> running -> ... -> reported
+```
+
+Two more states exist:
+
+- `stopped`: the orchestrator ran `subex stop` (P2.8).
+- `error`: the turn ended with an ERROR.
+
+`subex send` resumes an executor from `asking`, `reported`, `stopped`, or `error`.
+
+### P2.6 Printed output
+
+A call prints one header line (executor, state, turns), then the final message of the turn.
+It prints nothing else.
+
+Why: the full transcript stays in the state folder, so the orchestrator's context stays small.
+
+### P2.7 Mid-turn steering
+
+The runner watches a mailbox file while the turn runs.
+
+1. `subex send` writes the message to the mailbox when a turn is running.
+2. The runner reads the mailbox and calls `client.query(msg)`. The SDK delivers the message after the current tool calls finish.
+3. With `--now`, the runner calls `client.interrupt()` first, then sends the message. Use it for a hard redirect.
+
+`subex send` therefore has one meaning for the orchestrator: it steers the executor if a turn is running, and otherwise it starts a new turn.
+
+The runner exits only when two conditions hold:
+
+- the turn result has arrived;
+- the mailbox is empty.
+
+One lock per executor covers two steps:
+
+- the runner checks the mailbox, then marks the executor not running;
+- `subex send` checks the state, then writes the mailbox.
+
+Why: without the lock, a message that arrives just after the last check of the runner stays stuck in the mailbox.
+
+Two cases can happen:
+
+- Case A: `subex send` takes the lock first and sees `running`. It writes the mailbox, and the runner finds the message and continues the turn. `subex send` returns at once and prints one line: "queued into the running turn". Only the running call prints the turn result.
+  - Why: the harness does not wake the orchestrator twice for one turn.
+- Case B: the runner takes the lock first, finds the mailbox empty, marks the executor not running, and exits with its report. Then `subex send` sees `not running` and starts a new turn itself. It waits for the result of that turn, and it prints that result.
+
+The first output line of `subex send` says which case happened: "queued into the running turn" or "started a new turn".
+So the orchestrator knows whether the report that it already has saw the message.
+
+Rule in `protocol.md`: the orchestrator always runs `subex send` in the background, because in case B `subex send` runs a whole turn.
+
+The user can also run `subex send` from their own terminal, to correct an executor directly.
+
+### P2.8 Stopping an executor
+
+`subex stop` calls `client.interrupt()`.
+
+- The turn ends, and `subagent-executor` writes the result STOPPED and sets the state to `stopped`.
+- The session stays resumable, and a later `subex send` continues it with full context.
+- If the turn does not end within a few seconds, `subagent-executor` kills the runner process.
+
+Why: this copies how a Claude Code subagent that the orchestrator stopped with TaskStop can be continued later with SendMessage.
+
+## Commands
+
+```
+subex init [--scratch <path>]                         # create a session, print its id, e.g. s3f2
+subex sessions                                        # list recent sessions
+subex spawn s3f2.A [--backend <name>] [--agent <name>] --model <m> "brief"
+subex send s3f2.A [--now] "msg"                       # steer if running, else start a new turn (P2.7)
+subex allow s3f2.A "<permission rule>"                # grant a permission to one executor
+subex note s3f2 "fact"                                # add a fact to the shared log
+subex status s3f2                                     # one line per executor
+subex stop s3f2.A
+subex log s3f2.A [-f]                                 # full transcript
+subex agents                                          # list available agents
+```
+
+- `--model` is required. `subex spawn` shows an error when it is missing.
+- `--backend` is optional. The default is `claude`, the only backend in v1.
+- `--agent` is optional.
+- `--max-turns` is optional on `spawn` (P4.5).
+
+## P3. Repeated questions
+
+### P3.1 One shared log
+
+Each session has one markdown file, `<state>/log.md`.
+Each entry has an id (for example `Q7`), the executor that asked, the question, and the answer.
+When one turn holds several questions, each question gets its own log id.
+
+- `subex send` appends the question and the answer each time the orchestrator answers a question. It appends an entry only when the executor was in the `asking` state.
+- `subex send` does not log steering messages or follow-ups.
+- `subex note` appends a fact that no question started.
+
+Why: only answers to questions are useful to other executors. If a steering message holds a fact that other executors need, the orchestrator adds it with `subex note`.
+
+### P3.2 Executors read the log when they choose
+
+- The executor prompt gives the path of the log.
+- Executors read the log with their normal Read tool, when they decide to.
+
+### P3.3 References are plain text
+
+The orchestrator can write "see Q7", "check the log for the data paths", or a full answer.
+`subagent-executor` adds no special syntax.
+
+Why: `subagent-executor` only provides a convenient environment, and the models decide how to use it.
+
+### P3.4 Context line in the executor prompt
+
+The executor prompt says:
+
+> An answer given to another executor may come from a different context, which may not apply to your task.
+
+## P4. Executor backend: `claude`
+
+This section and P5 describe the `claude` backend, which is the only backend in v1.
+The Agent SDK is the executor side of this backend.
+
+### P4.1 Session lifecycle
+
+- Each runner opens one `ClaudeSDKClient` in streaming mode. Steering (P2.7) needs streaming mode.
+- On the first turn, the runner saves the `session_id` from the init message.
+- On later turns, the runner passes `resume=session_id`.
+- `subagent-executor` holds one lock file per executor, so two processes never write the same session.
+- The runner writes the raw SDK messages to `<state>/<exec>/transcript.jsonl`.
+
+Why the lock: the SDK docs warn that messages can be lost when two processes resume one session.
+
+### P4.2 Result convention
+
+- The executor's final message starts with `QUESTION` or `REPORT`.
+- The runner reads the first word. Any other start counts as a REPORT.
+
+Why: plain text needs no structured-output feature and no custom tool.
+
+### P4.3 System prompt and settings
+
+The system prompt has a base, and `subagent-executor` appends its own text to the base.
+
+The base depends on `--agent`:
+
+- Without `--agent`, the base is the SDK's `claude_code` preset.
+- With `--agent`, the prompt of the agent replaces the preset.
+
+In both cases, `subagent-executor` appends this text, in order:
+
+1. `executor-protocol.md`: the protocol rules (P2.3, P2.4, P3), the path of the log, the context line (P3.4), and the scratch-folder instruction (P6.2);
+2. `executor.md`: the user's own instructions.
+
+The runner fills in the log path and the scratch path in `executor-protocol.md` for each executor.
+
+Settings: `setting_sources = ["project", "local"]`.
+
+- Project and local CLAUDE.md files and settings load.
+- The `user` source does not load, so the global CLAUDE.md does not reach the executor.
+
+Why: the global CLAUDE.md holds orchestrator rules that confuse an executor. `executor.md` and `executor-protocol.md` hold the rules that executors need.
+
+### P4.4 Permissions
+
+- The permission mode is always `auto`. `subagent-executor` has no flag to change it.
+- A `can_use_tool` callback denies any call that the rules and the mode did not decide. Its message tells the executor to ask the orchestrator for the permission.
+- When a tool call is blocked, by the auto-mode classifier or by the `can_use_tool` callback, the executor asks the orchestrator in a QUESTION.
+- The orchestrator decides, or escalates to the user.
+- The orchestrator grants with `subex allow s3f2.A "<rule>"`.
+- `subex allow` stores the grants in `<state>/<exec>/allow.json`.
+- The runner passes the grants as allowed tools (or settings) on each resume.
+- A grant applies from the executor's next turn.
+
+Why this delay is acceptable: a grant almost always answers a QUESTION, and a QUESTION ends the turn.
+Applying a grant inside a running turn would need our own copy of Claude Code's permission-rule matching.
+
+Why `allow` is a separate command: an allow rule such as `Bash(subex send:*)` must never cover a grant. So each grant passes the orchestrator harness's own permission check, if the harness has one.
+
+### P4.5 Model and limits
+
+- `--model` is required on `spawn`.
+- `max_turns` defaults to 200 model round trips for each executor turn. `--max-turns` on `spawn` can change it. When the limit is hit, the turn ends with an ERROR.
+- The SDK's "turns" are model round trips. They differ from an executor turn in this doc, which is one CLI call.
+- There is no cost limit, because the user uses a subscription.
+
+### P4.6 Parallel edits
+
+`subagent-executor` does not stop two executors from editing the same folder.
+Running editing executors one at a time is the orchestrator's job.
+
+## P5. Agents
+
+### P5.1 Pass the agent name to the CLI
+
+`subex spawn ... --agent <name>` passes the name to the `claude` CLI's `--agent` flag.
+
+- The SDK has no first-class option for `--agent <name>`. `subagent-executor` passes it with `extra_args={"agent": name}` (evidence: SDK source `subprocess_cli.py:787-795`).
+- A test showed that `claude --agent Explore` applies Explore's tool limits.
+- The docs say that a non-empty agent prompt replaces the default system prompt. So an agent such as Explore runs with its own prompt and its own tool limits (P4.3).
+- `subagent-executor` assumes that the full Claude Code package is installed on the machine.
+
+### P5.2 Where agents come from
+
+- Built-in agents (for example Explore, general-purpose): Claude Code provides them.
+- Project agents: through the `project` setting source.
+- User agents in `~/.claude/agents/`: `subagent-executor` reads these files and passes them through the SDK option `ClaudeAgentOptions.agents`, a dict of `AgentDefinition`. The SDK sends the dict to the CLI in its initialize request, so `subagent-executor` uses no `--agents` flag.
+  - Before `subagent-executor` passes the agents, it removes their `model` and `permissionMode` fields.
+  - Why: `--model` is always required (P4.5), and the mode is always `auto` (P4.4).
+  - The `user` source does not load (P4.3), so `subagent-executor` must pass these agents itself.
+
+`subex agents` lists the names, their source, and their descriptions.
+It lists the built-in agents from a list that the tool keeps, plus the agent files from the search folders.
+
+### P5.3 Fields of an agent profile
+
+- `tools`: decides the executor's tools.
+- `model`: `subagent-executor` removes it from user agents (P5.2), because `--model` is required.
+- `permissionMode`: `subagent-executor` removes it from user agents (P5.2), because the mode is always `auto`.
+
+`subagent-executor` does not remove the `Agent` tool.
+An executor may spawn its own native subagents.
+
+- Such a subagent cannot ask the orchestrator anything. It runs from start to finish.
+- `subex log` shows only its final result. Its own transcript is a separate file, and it is rarely needed.
+
+## P6. Session, scratch, helper, packaging
+
+### P6.1 Session identity
+
+- `subex init` creates a session and prints a short id, for example `s3f2`.
+- Executor ids carry the session: `s3f2.A`.
+- The state folder is `~/.local/state/subagent-executor/<session-id>/`. This doc writes `<state>` for it.
+- `subex sessions` lists recent sessions with their start time, working folder, and scratch path.
+
+Why explicit ids: no environment variable of a specific harness is needed. After a context compaction, the orchestrator finds its id again with `subex sessions`.
+
+Why this location: the logs survive reboots and stay outside the repo, so the helper agent can read old logs.
+
+### P6.2 Scratch folder
+
+- With `--scratch`, executor A uses `<scratch>/A/`.
+- Without `--scratch`, executor A uses `<state>/scratch/A/`.
+
+For each executor, the runner:
+
+1. adds the folder to the executor's allowed folders;
+2. sets `TMPDIR` to the folder, so tools such as Python `tempfile` use it;
+3. tells the executor in its prompt to use the folder instead of its default scratchpad.
+
+Why: the executor's temp files then sit where the orchestrator can read them. The link between the two exists only through `subagent-executor`, so the harness does not do this by itself.
+
+### P6.3 Helper agent
+
+The helper is an agent that fixes problems with `subagent-executor` itself.
+
+Its knowledge is about `subagent-executor` and the Agent SDK.
+The Agent SDK part is specific to the `claude` backend.
+So the helper belongs to that backend, not to the core and not to an orchestrator adapter.
+Each backend ships its own helper, named `subagent-executor-<backend>-helper` (P1).
+
+- The `claude` backend ships `backends/claude/agents/helper.md`, in Claude Code agent format. Its agent name is `subagent-executor-claude-helper`.
+- The `claude` backend ships a separate command, `subagent-executor-claude-helper "problem"`.
+- Claude Code looks for agent files only in `.claude/agents/` and `~/.claude/agents/`. So the command reads `backends/claude/agents/helper.md`, converts it to JSON, and passes it inline. It runs `claude -p --permission-mode auto --agents '<json>' --agent subagent-executor-claude-helper`.
+- Why inline: installation copies nothing into the user's `~/.claude`, and the helper stays inside the tool's own folder.
+- `subagent-executor-claude-helper` does not import the runner code of `subagent-executor`, so it works when `subagent-executor` is broken.
+- Any orchestrator that has a shell can call `subagent-executor-claude-helper`.
+- The helper command prints the helper session id in a header line.
+- `subagent-executor-claude-helper --resume <id> "msg"` continues the same helper session.
+
+The helper:
+
+- knows this design doc, the `subagent-executor` source, the layout of the state folder, and the Agent SDK docs and source;
+- returns a diagnosis and a proposed fix, either a temporary workaround or a patch;
+- edits files only when the orchestrator tells it to;
+- runs on the default model, because the orchestrator trusts its diagnosis without checking.
+
+Why: the helper must work when `subagent-executor` or the SDK is broken.
+
+### P6.4 Packaging
+
+- The CLI is installed with `uv tool install -e .`, so the `subagent-executor` and `subex` commands exist in every shell, together with the helper command `subagent-executor-claude-helper`.
+- The core and the backends ship in one Python package. The `claude` backend lives in `subagent_executor/backends/claude/` and holds its own helper agent file (P1, P6.3).
+- The Claude Code adapter is a plugin that holds only the skill (P1).
+- Other harnesses load `protocol.md` as plain instructions.
+
+## Credentials
+
+By default, executors use the normal Claude Code sign-in.
+
+For long unattended runs, the user can create a long-lived token with `claude setup-token`:
+
+- Store it in `~/.config/subagent-executor/oauth_token`, with `chmod 600`.
+- `subagent-executor` reads the file and puts `CLAUDE_CODE_OAUTH_TOKEN` only into the environment of executor processes.
+- Never put the token in rc files. An export there reaches every process, including every agent's shell.
+
+## Out of v1
+
+- Non-blocking questions ("I assume X and continue").
+- Auto-answer: a Haiku call that matches a new question against the log and answers it from a past entry.
+- Plugin agents as executor profiles.
+- Git worktrees for parallel editing executors.
+
+## Open items to verify
+
+1. How `--append-system-prompt` combines with `--agent` in one command. The docs do not say. Fallback if the CLI drops the appended text: `subagent-executor` puts the protocol text at the start of the first user message. This item has low priority.
+2. Whether `can_use_tool` fires when the auto-mode classifier blocks a call. The decision does not depend on it (P4.4).
+3. Whether a session resumes from a new process, with its context, after `client.interrupt()` or after a kill (P2.8).
+4. The exact Python option names: `can_use_tool`, `setting_sources`, `permission_mode`, `resume`, `max_turns`, `agents`, `extra_args`.
+5. Whether `--agent` can choose an agent that `--agents` defines in the same command (P6.3, P5.2). The docs do not say. The expected answer is yes. This also affects P5.2, which passes user agents through `--agents`.
+6. Whether `--model` wins over a model that a built-in agent such as Explore sets for itself.
+7. Whether the `claude` CLI can list agents itself. If it can, that would replace the list of built-in agents that `subex agents` keeps (P5.2).
