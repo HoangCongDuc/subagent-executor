@@ -289,7 +289,7 @@ The system prompt has a base, and `subagent-executor` appends its own text to th
 The base depends on `--agent`:
 
 - Without `--agent`, the base is the SDK's `claude_code` preset.
-- With `--agent`, the prompt of the agent replaces the preset.
+- With `--agent`, the prompt of the agent replaces the preset. The runner still sends the preset plus the append; the CLI does the replacement, because the runner passes `--agent` as a raw CLI flag.
 
 In both cases, `subagent-executor` appends this text, in order:
 

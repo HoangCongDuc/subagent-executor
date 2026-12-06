@@ -1,4 +1,4 @@
-"""File lock shared by the core (session log now, per-executor lock later)."""
+"""File lock used by the core: the session log lock and the per-executor lock."""
 
 import fcntl
 from collections.abc import Iterator

@@ -15,12 +15,13 @@ This file walks through the code for each main flow.
 
 `exec.json` stores one of `running`, `asking`, `reported`, `stopped`, `error` (`records.py:State`).
 
-Most flows below end in a store step. It is always `executor.py:_store`, and it does four things:
+Most flows below end in a store step. It is always `executor.py:_store`, and it does five things:
 
 - it sets `state` (`executor.py:turn_state`);
 - it adds 1 to `turns`;
 - it sets `pid` and `host` to null;
-- it sets `pending_questions` (a list when the state is `asking`, else empty).
+- it sets `pending_questions` (a list when the state is `asking`, else empty);
+- it saves `backend_session_id` from the turn result, when the result has one.
 
 ---
 
