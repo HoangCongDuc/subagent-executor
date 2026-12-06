@@ -1,11 +1,11 @@
-"""Records shared by the core and the backends: the executor record and a turn result."""
+"""Records shared by the core and the backends: the executor record, a turn result, the turn hooks."""
 
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Literal
+from typing import Literal, Protocol, TypedDict
 
-State = Literal["running", "asking", "reported", "error"]
+State = Literal["running", "asking", "reported", "stopped", "error"]
 
 
 @dataclass
@@ -20,6 +20,7 @@ class ExecRecord:
     state: State = "running"
     turns: int = 0
     pid: int | None = None
+    host: str | None = None
     pending_questions: list[str] = field(default_factory=list)
     updated: str = ""
 
@@ -29,13 +30,38 @@ class TurnResult:
     """What a backend returns for one turn.
 
     `kind` is "done" when the executor wrote a final message (the core reads its
-    first word) and "error" when the runner failed; `text` is then a short error.
+    first word), "stopped" when `subex stop` ended the turn, and "error" when the
+    runner failed; `text` is then a short error.
     """
 
-    kind: Literal["done", "error"]
+    kind: Literal["done", "stopped", "error"]
     text: str
     backend_session_id: str | None
 
 
-# run_turn(record, message, exec_dir, scratch, system_append) -> TurnResult
-RunTurn = Callable[[ExecRecord, str, Path, Path, str], TurnResult]
+class _MailKind(TypedDict):
+    kind: Literal["steer", "stop"]
+
+
+class MailEntry(_MailKind, total=False):
+    """One line of `<exec>/mailbox.jsonl`: a steer (`text`, `now`) or a stop."""
+
+    text: str
+    now: bool
+
+
+class TurnHooks(Protocol):
+    """Callbacks from a backend into the core while a turn runs."""
+
+    def on_session(self, session_id: str) -> None:
+        """Store the backend session id at once, so a killed turn stays resumable."""
+
+    def take_mail(self) -> list[MailEntry]:
+        """Read and empty the mailbox under the executor lock."""
+
+    def finish(self, result: TurnResult) -> list[MailEntry]:
+        """Under the lock: store `result` and return [] if no steer waits; else return the steers."""
+
+
+# run_turn(record, message, exec_dir, scratch, system_append, hooks) -> TurnResult
+RunTurn = Callable[[ExecRecord, str, Path, Path, str, TurnHooks], TurnResult]

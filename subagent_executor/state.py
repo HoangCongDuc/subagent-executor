@@ -9,7 +9,7 @@ from datetime import datetime
 from pathlib import Path
 
 from subagent_executor.lock import file_lock
-from subagent_executor.records import ExecRecord
+from subagent_executor.records import ExecRecord, MailEntry
 
 
 class SubexError(Exception):
@@ -153,3 +153,19 @@ def scratch_dir(exec_id: str) -> Path:
     folder = session_dir(session)
     scratch = json.loads((folder / "session.json").read_text())["scratch"]
     return (Path(scratch) if scratch else folder / "scratch") / name
+
+
+def append_mail(folder: Path, entry: MailEntry) -> None:
+    """Append one entry to the mailbox of an executor. The caller holds the executor lock."""
+    with (folder / "mailbox.jsonl").open("a") as f:
+        f.write(json.dumps(entry) + "\n")
+
+
+def take_mail(folder: Path) -> list[MailEntry]:
+    """Read and empty the mailbox of an executor. The caller holds the executor lock."""
+    path = folder / "mailbox.jsonl"
+    if not path.is_file():
+        return []
+    entries = [json.loads(line) for line in path.read_text().splitlines()]
+    path.write_text("")
+    return entries

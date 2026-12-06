@@ -1,29 +1,40 @@
 import json
+import os
 import subprocess
 import sys
+import threading
+import time
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
+from subagent_executor import executor, procs
 from subagent_executor.backends import BACKENDS
 from subagent_executor.cli import main
 from subagent_executor.executor import split_questions
-from subagent_executor.records import ExecRecord, TurnResult
+from subagent_executor.lock import file_lock
+from subagent_executor.records import ExecRecord, TurnHooks, TurnResult
 
 TWO_QUESTIONS = "QUESTION\nQ: Which path?\nContext: a.py:3\nOptions: x, y\nDefault: x\n\nQ: Delete b?\nDefault: no\n"
 
 
 @pytest.fixture
 def fake(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
-    """Replace the claude backend; queue replies in `.replies`, read calls from `.calls`."""
-    calls: list[dict] = []
-    replies: list[TurnResult] = []
+    """Replace the claude backend; queue replies in `.replies`, read calls from `.calls`.
 
-    def run_turn(record: ExecRecord, message: str, exec_dir: Path, scratch: Path, append: str) -> TurnResult:
+    A reply is a TurnResult, or a function of the hooks that plays a turn and returns one.
+    """
+    calls: list[dict] = []
+    replies: list = []
+
+    def run_turn(
+        record: ExecRecord, message: str, exec_dir: Path, scratch: Path, append: str, hooks: TurnHooks
+    ) -> TurnResult:
         calls.append({"record": replace(record), "message": message, "scratch": scratch, "append": append})
-        return replies.pop(0)
+        reply = replies.pop(0)
+        return reply(hooks) if callable(reply) else reply
 
     monkeypatch.setitem(BACKENDS, "claude", run_turn)
     return SimpleNamespace(calls=calls, replies=replies)
@@ -124,34 +135,196 @@ def test_error_result(capsys, xdg, fake):
     assert record(xdg, f"{sid}.A")["state"] == "error"
 
 
-def set_running(xdg: Path, exec_id: str, pid: int) -> None:
+def set_running(xdg: Path, exec_id: str, pid: int, host: str | None = None) -> None:
     session, name = exec_id.split(".")
     path = xdg / session / name / "exec.json"
-    data = json.loads(path.read_text()) | {"state": "running", "pid": pid}
+    data = json.loads(path.read_text()) | {"state": "running", "pid": pid, "host": host or procs.hostname()}
     path.write_text(json.dumps(data))
 
 
-def test_send_while_running(capsys, xdg, fake):
+def mailbox(xdg: Path, exec_id: str) -> list[dict]:
+    session, name = exec_id.split(".")
+    path = xdg / session / name / "mailbox.jsonl"
+    return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+
+
+def spawned(capsys, fake, text: str = "REPORT") -> str:
+    """Create a session and an executor whose first turn reported; return the executor id."""
     sid = new_session(capsys)
-    fake.replies.append(done("REPORT"))
+    fake.replies.append(done(text))
     run(capsys, "spawn", f"{sid}.A", "--model", "m", "x")
-    set_running(xdg, f"{sid}.A", 1)  # pid 1 always exists
-    with pytest.raises(SystemExit) as e:
-        main(["send", f"{sid}.A", "hi"])
-    assert e.value.code == 1
-    assert "turn running" in capsys.readouterr().err
+    return f"{sid}.A"
+
+
+def test_send_while_running_queues(capsys, xdg, fake):
+    """Case A: a live runner on this host gets the message through the mailbox; no new turn."""
+    eid = spawned(capsys, fake)
+    set_running(xdg, eid, os.getpid())
+    assert run(capsys, "send", eid, "hi") == ["queued into the running turn"]
+    assert run(capsys, "send", eid, "--now", "go") == ["queued into the running turn"]
+    assert mailbox(xdg, eid) == [{"kind": "steer", "text": "hi", "now": False}, {"kind": "steer", "text": "go", "now": True}]
     assert len(fake.calls) == 1
+    assert (xdg / eid.split(".")[0] / "log.md").read_text() == ""
+
+
+def test_send_checks_state_under_lock(capsys, xdg, fake):
+    """Case B: the runner holds the lock, stores its result, and releases; send then starts a new turn."""
+    eid = spawned(capsys, fake)
+    set_running(xdg, eid, os.getpid())
+    folder = xdg / eid.split(".")[0] / "A"
+    held = threading.Event()
+
+    def runner_finishes() -> None:
+        with file_lock(folder / "lock"):
+            held.set()
+            time.sleep(0.3)
+            data = json.loads((folder / "exec.json").read_text()) | {"state": "reported", "pid": None}
+            (folder / "exec.json").write_text(json.dumps(data))
+
+    t = threading.Thread(target=runner_finishes)
+    t.start()
+    held.wait()
+    fake.replies.append(done("REPORT\nnew turn"))
+    out = run(capsys, "send", eid, "hi")
+    t.join()
+    assert out == ["started a new turn", f"{eid} reported turn 2", "REPORT", "new turn"]
+
+
+def test_steer_drained_at_end_of_turn(capsys, xdg, fake):
+    """A steer queued during the turn comes back from finish; the turn ends only with an empty mailbox."""
+    sid = new_session(capsys)
+    eid = f"{sid}.A"
+    seen: list = []
+
+    def turn(hooks: TurnHooks) -> TurnResult:
+        main(["send", eid, "also X"])  # the spawn process itself is the live runner
+        seen.append(hooks.finish(done("REPORT first")))
+        seen.append(hooks.finish(done("REPORT\nwith X")))
+        return done("REPORT\nwith X")
+
+    fake.replies.append(turn)
+    out = run(capsys, "spawn", eid, "--model", "m", "x")
+    assert seen == [[{"kind": "steer", "text": "also X", "now": False}], []]
+    assert out == ["queued into the running turn", f"{eid} reported turn 1", "REPORT", "with X"]
+    assert mailbox(xdg, eid) == []
+
+
+def test_session_id_saved_during_turn(capsys, xdg, fake):
+    """on_session writes the backend session id while the turn still runs, so a killed turn can resume."""
+    sid = new_session(capsys)
+    during: list[dict] = []
+
+    def turn(hooks: TurnHooks) -> TurnResult:
+        hooks.on_session("sess-early")
+        during.append(record(xdg, f"{sid}.A"))
+        return TurnResult("error", "runner error: boom", None)  # the backend fails before finish
+
+    fake.replies.append(turn)
+    out = run(capsys, "spawn", f"{sid}.A", "--model", "m", "x")
+    assert (during[0]["state"], during[0]["backend_session_id"]) == ("running", "sess-early")
+    assert out == [f"{sid}.A error turn 1", "runner error: boom"]
+    assert record(xdg, f"{sid}.A")["backend_session_id"] == "sess-early"
 
 
 def test_send_after_crashed_runner(capsys, xdg, fake):
-    sid = new_session(capsys)
-    fake.replies += [done("REPORT"), done("REPORT\nresumed")]
-    run(capsys, "spawn", f"{sid}.A", "--model", "m", "x")
+    eid = spawned(capsys, fake)
     dead = subprocess.run([sys.executable, "-c", "import os; print(os.getpid())"], capture_output=True, text=True)
-    set_running(xdg, f"{sid}.A", int(dead.stdout))
-    assert run(capsys, "status", sid)[0].split("\t")[1] == "error"
-    out = run(capsys, "send", f"{sid}.A", "go on")
-    assert out[:2] == ["started a new turn", f"{sid}.A reported turn 2"]
+    set_running(xdg, eid, int(dead.stdout))
+    (xdg / eid.split(".")[0] / "A" / "mailbox.jsonl").write_text('{"kind": "steer", "text": "stale", "now": false}\n')
+    assert run(capsys, "status", eid.split(".")[0])[0].split("\t")[1] == "error"
+    fake.replies.append(done("REPORT\nresumed"))
+    out = run(capsys, "send", eid, "go on")
+    assert out[:2] == ["started a new turn", f"{eid} reported turn 2"]
+    assert mailbox(xdg, eid) == []
+
+
+def test_runner_on_other_host_counts_as_dead(capsys, xdg, fake):
+    eid = spawned(capsys, fake)
+    set_running(xdg, eid, os.getpid(), host="some-other-host")
+    assert run(capsys, "status", eid.split(".")[0])[0].split("\t")[1] == "error"
+    fake.replies.append(done("REPORT"))
+    assert run(capsys, "send", eid, "go on")[0] == "started a new turn"
+
+
+def test_stop_when_idle(capsys, xdg, fake):
+    eid = spawned(capsys, fake)
+    assert run(capsys, "stop", eid) == [f"{eid} reported turn 1"]
+    assert mailbox(xdg, eid) == []
+
+
+def test_stop_honored_by_runner(capsys, xdg, fake):
+    """stop writes a stop entry; the runner takes it and ends the turn as STOPPED; both calls print it."""
+    sid = new_session(capsys)
+    eid = f"{sid}.A"
+    stopper = threading.Thread(target=main, args=(["stop", eid],))
+    taken: list = []
+
+    def turn(hooks: TurnHooks) -> TurnResult:
+        stopper.start()
+        deadline = time.monotonic() + 3
+        while not taken and time.monotonic() < deadline:
+            taken.extend(hooks.take_mail())
+            time.sleep(0.05)
+        result = TurnResult("stopped", "STOPPED", "sess-1")
+        hooks.finish(result)
+        return result
+
+    fake.replies.append(turn)
+    main(["spawn", eid, "--model", "m", "x"])
+    stopper.join()
+    assert taken == [{"kind": "stop"}]
+    out = capsys.readouterr().out.splitlines()  # two threads print, so the lines may interleave
+    assert sorted(out) == sorted([f"{eid} stopped turn 1", "STOPPED"] * 2)
+    assert record(xdg, eid)["state"] == "stopped"
+
+
+def test_stop_entry_wins_at_finish(capsys, xdg, fake):
+    """At the end of a turn, a stop entry drops the waiting steers and the result is stored."""
+    sid = new_session(capsys)
+    eid = f"{sid}.A"
+    folder = xdg / sid / "A"
+    seen: list = []
+
+    def turn(hooks: TurnHooks) -> TurnResult:
+        (folder / "mailbox.jsonl").write_text('{"kind": "steer", "text": "s", "now": false}\n{"kind": "stop"}\n')
+        seen.append(hooks.finish(done("REPORT\nfinished")))
+        return done("REPORT\nfinished")
+
+    fake.replies.append(turn)
+    out = run(capsys, "spawn", eid, "--model", "m", "x")
+    assert seen == [[]]
+    assert out == [f"{eid} reported turn 1", "REPORT", "finished"]
+    assert mailbox(xdg, eid) == []
+
+
+def test_stop_kill_fallback(capsys, xdg, fake, monkeypatch):
+    """A runner that ignores the mailbox is killed with its children after STOP_WAIT."""
+    eid = spawned(capsys, fake)
+    code = "import subprocess, time; subprocess.Popen(['sleep', '60']); time.sleep(60)"
+    proc = subprocess.Popen([sys.executable, "-c", code])
+    deadline = time.monotonic() + 5
+    while not procs.descendants(proc.pid) and time.monotonic() < deadline:
+        time.sleep(0.05)
+    child = procs.descendants(proc.pid)[0]
+    set_running(xdg, eid, proc.pid)
+    monkeypatch.setattr(executor, "STOP_WAIT", 0.3)
+    assert run(capsys, "stop", eid) == [f"{eid} stopped turn 2", "STOPPED"]
+    assert proc.wait(timeout=5) == -9
+    assert not _alive(child)
+    r = record(xdg, eid)
+    assert (r["state"], r["pid"], r["host"]) == ("stopped", None, None)
+    fake.replies.append(done("REPORT\nback"))
+    assert run(capsys, "send", eid, "continue")[:2] == ["started a new turn", f"{eid} reported turn 3"]
+
+
+def _alive(pid: int) -> bool:
+    """True when the process exists and is not a zombie."""
+    for _ in range(50):
+        stat = Path(f"/proc/{pid}/stat")
+        if not stat.exists() or stat.read_text().rsplit(")", 1)[1].split()[0] == "Z":
+            return False
+        time.sleep(0.05)
+    return True
 
 
 def test_send_unknown_executor(capsys):

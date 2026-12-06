@@ -32,8 +32,13 @@ def cmd_spawn(args: argparse.Namespace) -> None:
 
 
 def cmd_send(args: argparse.Namespace) -> None:
-    """Start a new turn of an executor."""
-    executor.send(args.exec_id, args.message)
+    """Steer the running turn of an executor, or start a new turn."""
+    executor.send(args.exec_id, args.message, args.now)
+
+
+def cmd_stop(args: argparse.Namespace) -> None:
+    """Stop the running turn of an executor."""
+    executor.stop(args.exec_id)
 
 
 def cmd_status(args: argparse.Namespace) -> None:
@@ -77,10 +82,15 @@ def build_parser() -> argparse.ArgumentParser:
     spawn.add_argument("brief")
     spawn.set_defaults(func=cmd_spawn)
 
-    send = sub.add_parser("send", help="start a new turn with a message")
+    send = sub.add_parser("send", help="steer the running turn, or start a new turn")
     send.add_argument("exec_id")
+    send.add_argument("--now", action="store_true", help="interrupt the running turn first")
     send.add_argument("message")
     send.set_defaults(func=cmd_send)
+
+    stop = sub.add_parser("stop", help="stop the running turn")
+    stop.add_argument("exec_id")
+    stop.set_defaults(func=cmd_stop)
 
     status = sub.add_parser("status", help="one line per executor")
     status.add_argument("session")

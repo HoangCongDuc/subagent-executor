@@ -1,10 +1,12 @@
-"""Claude backend runner: run one executor turn through the Agent SDK (P4.1-P4.3)."""
+"""Claude backend runner: run one executor turn through the Agent SDK (P4.1-P4.3), with steering (P2.7, P2.8)."""
 
 import asyncio
 import json
-from dataclasses import dataclass, fields, is_dataclass
+from collections.abc import AsyncIterator
+from dataclasses import dataclass, field, fields, is_dataclass
 from pathlib import Path
 from typing import Any, TextIO
+from uuid import uuid4
 
 from claude_agent_sdk import (
     AssistantMessage,
@@ -14,10 +16,14 @@ from claude_agent_sdk import (
     ResultMessage,
     SystemMessage,
     TextBlock,
+    UserMessage,
 )
 
-from subagent_executor.records import ExecRecord, TurnResult
+from subagent_executor.records import ExecRecord, MailEntry, TurnHooks, TurnResult
 from subagent_executor.state import config_dir
+
+
+POLL_SECONDS = 0.3
 
 
 @dataclass
@@ -28,13 +34,54 @@ class _Progress:
     last_text: str = ""
 
 
+@dataclass
+class _Tracker:
+    """Decides when the turn is over (P2.7).
+
+    The CLI runs with --replay-user-messages, so it echoes each user message we
+    send, with our uuid, when it takes the message in. The turn is over when every
+    sent message was echoed and a ResultMessage came after the last echo. This
+    covers a steer that starts its own CLI turn and an extra result before the
+    real answer (after resume).
+    """
+
+    unechoed: set[str] = field(default_factory=set)
+    answered: bool = False
+    stopping: bool = False
+    result: ResultMessage | None = None
+
+    def expect(self) -> str:
+        """Register a message that we are about to send; return its uuid."""
+        uid = str(uuid4())
+        self.unechoed.add(uid)
+        self.answered = False
+        return uid
+
+    def supersede(self) -> None:
+        """Forget messages that an interrupt made obsolete."""
+        self.unechoed.clear()
+        self.answered = False
+
+    def observe(self, msg: Message) -> None:
+        """Count an echo of one of our messages, or a result."""
+        if isinstance(msg, UserMessage) and msg.uuid in self.unechoed:
+            self.unechoed.discard(msg.uuid)
+            self.answered = False
+        elif isinstance(msg, ResultMessage):
+            self.result, self.answered = msg, True
+
+    def done(self) -> bool:
+        """True when every sent message was echoed and a result came after the last echo."""
+        return self.answered and not self.unechoed
+
+
 def run_turn(
-    record: ExecRecord, message: str, exec_dir: Path, scratch: Path, system_append: str
+    record: ExecRecord, message: str, exec_dir: Path, scratch: Path, system_append: str, hooks: TurnHooks
 ) -> TurnResult:
     """Run one turn: send `message`, stream the reply into the transcript, return the result."""
     progress = _Progress(record.backend_session_id)
     try:
-        return asyncio.run(_run(record, message, exec_dir, scratch, system_append, progress))
+        return asyncio.run(_run(record, message, exec_dir, scratch, system_append, hooks, progress))
     except Exception as e:
         return TurnResult("error", f"runner error: {e}", progress.session_id)
 
@@ -45,22 +92,79 @@ async def _run(
     exec_dir: Path,
     scratch: Path,
     system_append: str,
+    hooks: TurnHooks,
     progress: _Progress,
 ) -> TurnResult:
-    """Open a streaming client, send one query, and read until the ResultMessage."""
-    result: ResultMessage | None = None
+    """Open a streaming client, send the message, poll the mailbox, and read until the turn is over."""
+    tracker = _Tracker()
     with (exec_dir / "transcript.jsonl").open("a") as transcript:
         _write(transcript, {"_type": "Prompt", "content": message})
         async with ClaudeSDKClient(build_options(record, scratch, system_append)) as client:
-            await client.query(message)
-            async for msg in client.receive_response():
-                _write(transcript, _jsonable(msg))
-                _track(msg, progress)
-                if isinstance(msg, ResultMessage):
-                    result = msg
-    if result is None:
-        return TurnResult("error", "the turn ended without a result", progress.session_id)
-    return _turn_result(result, progress)
+            await _send(client, message, tracker.expect())
+            poller = asyncio.create_task(_poll(client, tracker, hooks))
+            try:
+                return await _read(client, tracker, hooks, progress, transcript)
+            finally:
+                poller.cancel()
+
+
+async def _read(
+    client: ClaudeSDKClient, tracker: _Tracker, hooks: TurnHooks, progress: _Progress, transcript: TextIO
+) -> TurnResult:
+    """Read messages until the turn is over and the core finds no waiting steer."""
+    async for msg in client.receive_messages():
+        _write(transcript, _jsonable(msg))
+        _track(msg, progress, hooks)
+        tracker.observe(msg)
+        if not tracker.done():
+            continue
+        result = _turn_result(tracker.result, progress, tracker.stopping)
+        steers = hooks.finish(result)
+        if not steers:
+            return result
+        for entry in steers:
+            await _apply(client, tracker, entry)
+    return TurnResult("error", "the turn ended without a result", progress.session_id)
+
+
+async def _poll(client: ClaudeSDKClient, tracker: _Tracker, hooks: TurnHooks) -> None:
+    """Every POLL_SECONDS, drain the mailbox and act on each entry."""
+    while True:
+        await asyncio.sleep(POLL_SECONDS)
+        for entry in hooks.take_mail():
+            await _apply(client, tracker, entry)
+
+
+async def _apply(client: ClaudeSDKClient, tracker: _Tracker, entry: MailEntry) -> None:
+    """Act on one mailbox entry: stop -> interrupt; steer -> query; steer with now -> interrupt, then query.
+
+    The tracker is updated before the first await, so `_read` never ends the turn
+    between taking a steer from the mailbox and sending it.
+    """
+    if tracker.stopping:
+        return  # a stop wins over later steers
+    if entry["kind"] == "stop":
+        tracker.stopping = True
+        tracker.supersede()
+        await client.interrupt()
+        return
+    if entry.get("now"):
+        tracker.supersede()
+        uid = tracker.expect()
+        await client.interrupt()
+    else:
+        uid = tracker.expect()
+    await _send(client, entry["text"], uid)
+
+
+async def _send(client: ClaudeSDKClient, text: str, uid: str) -> None:
+    """Send one user message with our uuid, so the CLI echo can be matched to it."""
+    message = {"type": "user", "message": {"role": "user", "content": text}, "parent_tool_use_id": None, "uuid": uid}
+
+    async def one() -> AsyncIterator[dict[str, Any]]:
+        yield message
+
+    await client.query(one())
 
 
 def build_options(record: ExecRecord, scratch: Path, system_append: str) -> ClaudeAgentOptions:
@@ -75,6 +179,7 @@ def build_options(record: ExecRecord, scratch: Path, system_append: str) -> Clau
         resume=record.backend_session_id,
         add_dirs=[scratch],
         env=build_env(scratch),
+        extra_args={"replay-user-messages": None},
     )
 
 
@@ -87,19 +192,23 @@ def build_env(scratch: Path) -> dict[str, str]:
     return env
 
 
-def _track(msg: Message, progress: _Progress) -> None:
-    """Save the session id from the init message and the last top-level assistant text."""
+def _track(msg: Message, progress: _Progress, hooks: TurnHooks) -> None:
+    """Save the session id from the init message (and tell the core when it is new), and the last top-level text."""
     if isinstance(msg, SystemMessage) and msg.subtype == "init":
-        progress.session_id = msg.data["session_id"]
+        if msg.data["session_id"] != progress.session_id:
+            progress.session_id = msg.data["session_id"]
+            hooks.on_session(progress.session_id)
         return
     if isinstance(msg, AssistantMessage) and msg.parent_tool_use_id is None:
         text = "".join(b.text for b in msg.content if isinstance(b, TextBlock))
         progress.last_text = text or progress.last_text
 
 
-def _turn_result(result: ResultMessage, progress: _Progress) -> TurnResult:
-    """Map the ResultMessage to a TurnResult; error subtypes (e.g. max turns) give "error"."""
+def _turn_result(result: ResultMessage, progress: _Progress, stopping: bool = False) -> TurnResult:
+    """Map the ResultMessage to a TurnResult: an interrupt by stop gives "stopped", error subtypes give "error"."""
     session_id = progress.session_id or result.session_id
+    if stopping and result.subtype != "success":
+        return TurnResult("stopped", "STOPPED", session_id)
     if result.is_error or result.subtype != "success":
         detail = "; ".join(result.errors or []) or result.result or ""
         label = "" if result.subtype == "success" else result.subtype  # API errors come as "success"
