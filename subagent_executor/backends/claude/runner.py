@@ -31,6 +31,25 @@ from subagent_executor.state import config_dir
 
 POLL_SECONDS = 0.3
 
+# Harness tools that act outside the executor's task: schedules, other sessions, publishing.
+# The executor asks through a QUESTION result, and the orchestrator does the planning.
+BLOCKED_TOOLS = [
+    "AskUserQuestion",
+    "EnterPlanMode",
+    "ExitPlanMode",
+    "CronCreate",
+    "CronDelete",
+    "CronList",
+    "ScheduleWakeup",
+    "RemoteTrigger",
+    "PushNotification",
+    "SendMessage",
+    "ListAgents",
+    "Workflow",
+    "PublishPlugin",
+    "ShareOnboardingGuide",
+]
+
 # A grant such as `WebFetch` allows a whole tool, so the SDK warns that can_use_tool never sees it. That is intended.
 warnings.filterwarnings("ignore", category=CanUseToolShadowedWarning)
 
@@ -251,6 +270,7 @@ def build_options(
         env=build_env(scratch, exec_id),
         extra_args=extra_args,
         allowed_tools=allow or [],
+        disallowed_tools=BLOCKED_TOOLS,
         can_use_tool=deny_call,
         agents=user_agent_definitions(),
     )

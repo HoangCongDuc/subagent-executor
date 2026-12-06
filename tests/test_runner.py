@@ -33,6 +33,7 @@ def test_options(tmp_path: Path):
     assert opts.env == {"TMPDIR": str(tmp_path / "sc")}
     assert opts.extra_args == {"replay-user-messages": None}
     assert (opts.allowed_tools, opts.can_use_tool, opts.agents) == ([], runner.deny_call, {})
+    assert {"CronCreate", "SendMessage", "Workflow"} <= set(opts.disallowed_tools)
 
 
 def test_options_agent_allow_and_marker(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):

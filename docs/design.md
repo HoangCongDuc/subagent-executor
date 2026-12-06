@@ -366,6 +366,8 @@ It lists the built-in agents from a list that the tool keeps, plus the agent fil
 - `model`: `subagent-executor` removes it from user agents (P5.2), because `--model` is required.
 - `permissionMode`: `subagent-executor` removes it from user agents (P5.2), because the mode is always `auto`.
 
+The runner blocks harness tools that act outside the executor's task, with `disallowed_tools`: schedules (`CronCreate`, `CronDelete`, `CronList`, `ScheduleWakeup`, `RemoteTrigger`), other sessions (`SendMessage`, `ListAgents`, `Workflow`), notifications (`PushNotification`), publishing (`PublishPlugin`, `ShareOnboardingGuide`), and the tools that the orchestrator owns (`AskUserQuestion`, because the executor asks with a QUESTION result; `EnterPlanMode` and `ExitPlanMode`). In SDK sessions the subagent tool is named `Task`, and it stays. The list is `BLOCKED_TOOLS` in `runner.py`.
+
 `subagent-executor` does not remove the `Agent` tool.
 An executor may spawn its own native subagents.
 

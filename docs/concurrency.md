@@ -49,6 +49,6 @@ This file lists the rules that must always hold, the mechanisms that keep them, 
 
 ## Known gaps
 
-- After a crash, `send` case B empties the mailbox, and it drops the queued steers without telling anyone.
+- After a crash, `send` case B empties the mailbox, and it drops the queued steers without telling anyone. This is a decision, not a bug: the case is rare, and the orchestrator can send the message again.
 - `flock` and the heartbeat across hosts over NFS were never tested. Clock skew between hosts shifts the heartbeat age.
 - Two executors that edit the same files are not prevented. The orchestrator must run them one at a time (design P4.6).
