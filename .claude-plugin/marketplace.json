@@ -1,0 +1,8 @@
+{
+  "name": "subagent-executor",
+  "owner": {"name": "HoangCongDuc"},
+  "description": "Claude Code plugin for subagent-executor (subex).",
+  "plugins": [
+    {"name": "subagent-executor", "source": "./adapters/claude-code"}
+  ]
+}

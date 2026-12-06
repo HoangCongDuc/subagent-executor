@@ -7,6 +7,8 @@ This file explains how to run subex from the source, how to test it, how to debu
 - `uv sync` installs the dependencies into `.venv/`.
 - `uv run subex <command>` runs the CLI from the source.
 - `uv tool install -e .` installs `subex`, `subagent-executor`, and `subagent-executor-claude-helper` for every shell. The install is editable, so code changes apply at once.
+- `claude --plugin-dir adapters/claude-code` starts Claude Code with the plugin from the source, for one session.
+- `claude plugin validate . --strict` checks the marketplace file and the plugin.
 
 ## Tests
 
