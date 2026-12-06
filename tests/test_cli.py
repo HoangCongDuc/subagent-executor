@@ -7,12 +7,6 @@ import pytest
 from subagent_executor.cli import main
 
 
-@pytest.fixture(autouse=True)
-def xdg(tmp_path, monkeypatch):
-    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path))
-    return tmp_path / "subagent-executor"
-
-
 def init(capsys, *args: str) -> str:
     main(["init", *args])
     return capsys.readouterr().out.strip()
