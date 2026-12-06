@@ -55,6 +55,8 @@ The first output line says what happened:
 - "started a new turn": the executor was idle, and `send` ran a new turn and prints its result. When it answered questions, the line adds "; logged Q7, Q8".
 
 With "queued", wait for the running call to exit; its result covers your message.
+One exception: when the turn ends with ERROR or STOPPED, a queued message may never reach the executor.
+The result then ends with "Dropped messages:" and lists them. Send them again if you still need them.
 With "started a new turn", a report that you got earlier did not see your message; the new result does.
 
 ## Permissions
@@ -69,6 +71,8 @@ A blocked tool call comes back as a QUESTION that names the rule.
 
 - `subex status s3f2`: one line per executor. Use it to see who is running.
 - `subex stop s3f2.A`: stop the running turn. The executor stays resumable.
+  When the runner does not stop within a few seconds, `stop` kills it.
+  Then the background `spawn` or `send` call prints nothing, and the output of `stop` is the result.
 - `subex log s3f2.A`: the full transcript. It is large. Read it only when you need it, for example to debug a bad result.
 
 ## Parallel executors

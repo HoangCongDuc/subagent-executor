@@ -242,6 +242,7 @@ def test_runner_on_other_host_needs_heartbeat(capsys, xdg, fake):
     eid = spawned(capsys, fake)
     sid = eid.split(".")[0]
     set_running(xdg, eid, os.getpid(), host="some-other-host")
+    (xdg / sid / "A" / "heartbeat").unlink()
     assert run(capsys, "status", sid)[0].split("\t")[1] == "error"  # no heartbeat
     procs.write_heartbeat(xdg / sid / "A")
     assert run(capsys, "status", sid)[0].split("\t")[1] == "running"
@@ -346,7 +347,7 @@ def test_stop_entry_wins_at_finish(capsys, xdg, fake):
     fake.replies.append(turn)
     out = run(capsys, "spawn", eid, "--model", "m", "x")
     assert seen == [[]]
-    assert out == [f"{eid} reported turn 1", "REPORT", "finished"]
+    assert out == [f"{eid} reported turn 1", "REPORT", "finished", "", "Dropped messages:", "- s"]
     assert mailbox(xdg, eid) == []
 
 
@@ -360,10 +361,11 @@ def test_stop_kill_fallback(capsys, xdg, fake, monkeypatch):
         time.sleep(0.05)
     child = procs.descendants(proc.pid)[0]
     set_running(xdg, eid, proc.pid)
+    (xdg / eid.split(".")[0] / "A" / "mailbox.jsonl").write_text('{"kind": "steer", "text": "queued", "now": false}\n')
     monkeypatch.setattr(executor, "STOP_WAIT", 0.3)
     marked: list[str] = []
     monkeypatch.setattr(procs, "kill_marked", marked.append)
-    assert run(capsys, "stop", eid) == [f"{eid} stopped turn 2", "STOPPED"]
+    assert run(capsys, "stop", eid) == [f"{eid} stopped turn 2", "STOPPED", "", "Dropped messages:", "- queued"]
     assert marked == [eid]
     assert proc.wait(timeout=5) == -9
     assert not _alive(child)
@@ -448,3 +450,167 @@ def test_log(capsys, xdg, fake):
         "tool result: a.py",
         "result success: REPORT ok",
     ]
+
+
+def dead_pid() -> int:
+    out = subprocess.run([sys.executable, "-c", "import os; print(os.getpid())"], capture_output=True, text=True)
+    return int(out.stdout)
+
+
+def test_heartbeat_written_before_turn(capsys, xdg, fake):
+    """spawn and send write the heartbeat (atomically) before the runner starts, so another host sees a live runner."""
+    sid = new_session(capsys)
+    folder = xdg / sid / "A"
+    fresh: list[bool] = []
+
+    def turn(hooks: TurnHooks) -> TurnResult:
+        fresh.append(procs.heartbeat_fresh(folder))
+        return done("REPORT")
+
+    fake.replies += [turn, turn]
+    run(capsys, "spawn", f"{sid}.A", "--model", "m", "x")
+    (folder / "heartbeat").unlink()
+    run(capsys, "send", f"{sid}.A", "more")
+    assert fresh == [True, True]
+    assert not (folder / "heartbeat.tmp").exists()
+
+
+def test_send_waits_while_old_turn_closes(capsys, xdg, fake):
+    """Case B: the old turn holds the lock from finish through the client close; send starts only after that."""
+    sid = new_session(capsys)
+    eid = f"{sid}.A"
+    events: list[str] = []
+    sender = threading.Thread(target=main, args=(["send", eid, "next"],))
+
+    def old_turn(hooks: TurnHooks) -> TurnResult:
+        assert hooks.finish(done("REPORT\nold")) == []
+        sender.start()
+        time.sleep(0.3)  # the client closes; the old CLI still runs
+        events.append("closed")
+        return done("REPORT\nold")
+
+    def new_turn(hooks: TurnHooks) -> TurnResult:
+        events.append("new turn")
+        return done("REPORT\nnew")
+
+    fake.replies += [old_turn, new_turn]
+    main(["spawn", eid, "--model", "m", "x"])
+    sender.join()
+    assert events == ["closed", "new turn"]
+    assert fake.calls[1]["record"].turns == 1
+    assert "started a new turn" in capsys.readouterr().out
+
+
+def test_poller_error_stores_error(capsys, xdg, monkeypatch):
+    """The real runner with a client that never answers: a take_mail failure ends the turn; the state is not running."""
+    from subagent_executor.backends.claude import runner
+    from tests.test_runner import SDK
+
+    monkeypatch.setattr(runner, "ClaudeSDKClient", SDK)
+    monkeypatch.setattr(runner, "POLL_SECONDS", 0.01)
+    monkeypatch.setattr(SDK, "answer", False)
+
+    def broken(self: executor._Turn) -> list:
+        raise OSError("disk gone")
+
+    monkeypatch.setattr(executor._Turn, "take_mail", broken)
+    sid = new_session(capsys)
+    out = run(capsys, "spawn", f"{sid}.A", "--model", "m", "x")
+    assert out == [f"{sid}.A error turn 1", "runner error: disk gone"]
+    assert record(xdg, f"{sid}.A")["state"] == "error"
+
+
+def test_queued_steer_listed_after_runner_error(capsys, xdg, fake):
+    """A steer that send reported as queued, then dropped by a forced finish, appears in the ERROR text."""
+    sid = new_session(capsys)
+    eid = f"{sid}.A"
+
+    def turn(hooks: TurnHooks) -> TurnResult:
+        main(["send", eid, "also X"])
+        return TurnResult("error", "runner error: boom", None)
+
+    fake.replies.append(turn)
+    out = run(capsys, "spawn", eid, "--model", "m", "x")
+    assert out == ["queued into the running turn", f"{eid} error turn 1", "runner error: boom", "", "Dropped messages:", "- also X"]
+
+
+def test_steer_after_stop_dropped(capsys, xdg, fake):
+    """take_mail passes the stop but not a steer after it; the stopped result lists that steer."""
+    sid = new_session(capsys)
+    folder = xdg / sid / "A"
+    taken: list = []
+
+    def turn(hooks: TurnHooks) -> TurnResult:
+        (folder / "mailbox.jsonl").write_text('{"kind": "stop"}\n{"kind": "steer", "text": "a", "now": false}\n')
+        taken.extend(hooks.take_mail())
+        (folder / "mailbox.jsonl").write_text('{"kind": "steer", "text": "b", "now": true}\n')
+        taken.extend(hooks.take_mail())
+        assert hooks.finish(done("REPORT\nfirst")) == []  # an earlier stop makes the result final
+        return done("REPORT\nfirst")
+
+    fake.replies.append(turn)
+    out = run(capsys, "spawn", f"{sid}.A", "--model", "m", "x")
+    assert taken == [{"kind": "stop"}]
+    assert out == [f"{sid}.A reported turn 1", "REPORT", "first", "", "Dropped messages:", "- a", "- b"]
+
+
+def test_stop_runner_on_other_host(capsys, xdg, fake, monkeypatch):
+    """A live runner on another host cannot be killed from here: stop says so, exits 1, and leaves the state."""
+    eid = spawned(capsys, fake)
+    set_running(xdg, eid, 12345, host="other-host")
+    procs.write_heartbeat(xdg / eid.split(".")[0] / "A")
+    monkeypatch.setattr(executor, "STOP_WAIT", 0.2)
+    marked: list[str] = []
+    monkeypatch.setattr(procs, "kill_marked", marked.append)
+    with pytest.raises(SystemExit) as e:
+        main(["stop", eid])
+    assert e.value.code == 1
+    assert capsys.readouterr().err == "subex: the runner on host other-host could not be stopped from here\n"
+    assert record(xdg, eid)["state"] == "running" and marked == []
+
+
+def test_stop_spares_newer_runner(capsys, xdg, fake, monkeypatch):
+    """The runner that stop saw finishes, and a newer turn starts during the wait: stop must not kill it."""
+    eid = spawned(capsys, fake)
+    old, new = (subprocess.Popen(["sleep", "30"]) for _ in range(2))
+    set_running(xdg, eid, old.pid)
+    monkeypatch.setattr(executor, "STOP_WAIT", 0.5)
+    marked: list[str] = []
+    monkeypatch.setattr(procs, "kill_marked", marked.append)
+
+    def newer_turn() -> None:
+        time.sleep(0.1)
+        set_running(xdg, eid, new.pid)
+
+    t = threading.Thread(target=newer_turn)
+    t.start()
+    try:
+        assert run(capsys, "stop", eid) == [f"{eid} running turn 1"]
+        t.join()
+        assert new.poll() is None and old.poll() is None and marked == []
+        assert record(xdg, eid)["pid"] == new.pid
+    finally:
+        old.kill()
+        new.kill()
+
+
+def test_stop_crashed_runner(capsys, xdg, fake, monkeypatch):
+    """stop on a dead runner: kill its marked CLI, store error, print the header and the crash text."""
+    eid = spawned(capsys, fake)
+    set_running(xdg, eid, dead_pid())
+    (xdg / eid.split(".")[0] / "A" / "mailbox.jsonl").write_text('{"kind": "steer", "text": "lost", "now": false}\n')
+    marked: list[str] = []
+    monkeypatch.setattr(procs, "kill_marked", marked.append)
+    out = run(capsys, "stop", eid)
+    assert out == [f"{eid} error turn 2", executor.CRASHED, "", "Dropped messages:", "- lost"]
+    assert marked == [eid]
+    r = record(xdg, eid)
+    assert (r["state"], r["pid"]) == ("error", None)
+    assert mailbox(xdg, eid) == []
+
+
+def test_bad_exec_id(capsys):
+    with pytest.raises(SystemExit) as e:
+        main(["send", "nodot", "hi"])
+    assert e.value.code == 1
+    assert capsys.readouterr().err.startswith("subex: bad executor id: nodot")

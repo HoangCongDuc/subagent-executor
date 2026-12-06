@@ -110,7 +110,9 @@ def log_answers(exec_id: str, questions: list[str], answer: str) -> list[str]:
 
 def split_exec_id(exec_id: str) -> tuple[str, str]:
     """Split `s3f2.A` into the session id and the executor name."""
-    session, name = exec_id.split(".", 1)
+    session, _, name = exec_id.partition(".")
+    if not session or not name:
+        raise SubexError(f"bad executor id: {exec_id}; expected <session>.<name>, e.g. s3f2.A")
     return session, name
 
 

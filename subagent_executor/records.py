@@ -69,8 +69,13 @@ class TurnHooks(Protocol):
     def take_mail(self) -> list[MailEntry]:
         """Read and empty the mailbox under the executor lock."""
 
-    def finish(self, result: TurnResult) -> list[MailEntry]:
-        """Under the lock: store `result` and return [] if no steer waits; else return the steers."""
+    def finish(self, result: TurnResult, force: bool = False) -> list[MailEntry]:
+        """Return the waiting steers; or, if none waits or `force`, take `result` as final and return [].
+
+        After [] the core holds the executor lock until it stores the result, which
+        happens after `run_turn` returns. So the backend must stop every task that
+        calls a hook, then close its client and return.
+        """
 
 
 # list_agents(cwd) -> every agent that a spawn with --agent can name

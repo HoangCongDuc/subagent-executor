@@ -74,22 +74,27 @@ def test_env_with_token(tmp_path: Path):
 
 
 class Hooks:
-    """Fake core hooks: record session ids, hand out queued steers at finish."""
+    """Fake core hooks: record session ids and calls, hand out queued steers at finish unless forced."""
 
     def __init__(self, steers: list[list[MailEntry]] | None = None) -> None:
         self.sessions: list[str] = []
         self.finished: list[TurnResult] = []
+        self.forced: list[bool] = []
+        self.events: list[str] = []
         self.steers = steers or []
 
     def on_session(self, session_id: str) -> None:
         self.sessions.append(session_id)
 
     def take_mail(self) -> list[MailEntry]:
+        self.events.append("take_mail")
         return []
 
-    def finish(self, result: TurnResult) -> list[MailEntry]:
+    def finish(self, result: TurnResult, force: bool = False) -> list[MailEntry]:
+        self.events.append("finish")
         self.finished.append(result)
-        return self.steers.pop(0) if self.steers else []
+        self.forced.append(force)
+        return self.steers.pop(0) if self.steers and not force else []
 
 
 def test_track_and_result():
@@ -157,12 +162,34 @@ def test_tracker_late_steer_and_injected_result():
 def test_tracker_now_and_stop():
     t = runner._Tracker()
     t.observe(echo(t.expect()))
-    t.supersede()
-    redirect = t.expect()
+    redirect = t.redirect()
     t.observe(result("error_during_execution", True, None))  # the interrupted result comes before the echo
     assert not t.done()
     t.observe(echo(redirect))
     t.observe(result())
+    assert t.done()
+
+
+def test_tracker_now_error_after_echo():
+    """The error result of the interrupted turn is skipped even when it comes after the echo of the new message."""
+    t = runner._Tracker()
+    t.observe(echo(t.expect()))
+    redirect = t.redirect()
+    t.observe(echo(redirect))
+    t.observe(result("error_during_execution", True, None))
+    assert not t.done()
+    t.observe(result(text="REPORT new"))
+    assert t.done() and t.result.result == "REPORT new"
+
+
+def test_tracker_stop_keeps_error_result():
+    """After a --now, a stop still ends the turn with its error result."""
+    t = runner._Tracker()
+    t.observe(echo(t.expect()))
+    t.redirect()
+    t.stopping = True
+    t.supersede()
+    t.observe(result("error_during_execution", True, None))
     assert t.done()
 
 
@@ -198,7 +225,22 @@ def test_read_sends_steers_from_finish():
 
     out, hooks, client = asyncio.run(play())
     assert [r.text for r in hooks.finished] == ["REPORT first", "REPORT more"]
-    assert out.text == "REPORT more" and client.interrupts == 1
+    assert out.text == "REPORT more" and client.interrupts == 0  # the CLI turn was over: nothing to interrupt
+
+
+def test_read_stopping_forces_finish():
+    """A stop that lost the race to a success result: finish is forced, so waiting steers cannot keep the turn open."""
+
+    async def play() -> tuple[TurnResult, Hooks]:
+        client, tracker = FakeClient(), runner._Tracker()
+        hooks = Hooks(steers=[[{"kind": "steer", "text": "late", "now": False}]])
+        await runner._send(client, "first", tracker.expect())
+        tracker.stopping = True
+        out = await asyncio.wait_for(runner._read(client, tracker, hooks, runner._Progress("s"), io.StringIO()), 2)
+        return out, hooks
+
+    out, hooks = asyncio.run(play())
+    assert (out.kind, out.text, hooks.forced) == ("done", "REPORT first", [True])
 
 
 def test_apply_stop_ignores_later_steers():
@@ -210,3 +252,59 @@ def test_apply_stop_ignores_later_steers():
 
     tracker, client = asyncio.run(play())
     assert tracker.stopping and client.interrupts == 1 and client.queue.empty()
+
+
+class SDK(FakeClient):
+    """A ClaudeSDKClient stand-in for run_turn; its close takes a moment, as the real one does."""
+
+    log: list[str] = []
+    answer = True
+
+    def __init__(self, options: Any) -> None:
+        super().__init__()
+
+    async def query(self, prompt: AsyncIterator[dict[str, Any]]) -> None:
+        if self.answer:
+            await super().query(prompt)
+
+    async def __aenter__(self) -> "SDK":
+        return self
+
+    async def __aexit__(self, *exc: object) -> None:
+        self.log.append("close")
+        await asyncio.sleep(0.1)  # a live poller would tick during this sleep
+
+
+def turn(tmp_path: Path, hooks: Hooks) -> TurnResult:
+    rec = ExecRecord("claude", "haiku", 7, str(tmp_path))
+    return runner.run_turn(rec, "go", tmp_path, tmp_path, "A", hooks)
+
+
+@pytest.fixture
+def sdk(monkeypatch: pytest.MonkeyPatch) -> type[SDK]:
+    monkeypatch.setattr(runner, "ClaudeSDKClient", SDK)
+    monkeypatch.setattr(runner, "POLL_SECONDS", 0.01)
+    monkeypatch.setattr(SDK, "log", [])
+    return SDK
+
+
+def test_poller_error_ends_turn(tmp_path: Path, sdk: type[SDK], monkeypatch: pytest.MonkeyPatch):
+    """The client never answers; take_mail fails in the poller; the turn ends with an error instead of hanging."""
+    monkeypatch.setattr(sdk, "answer", False)
+
+    def broken() -> list[MailEntry]:
+        raise OSError("disk gone")
+
+    hooks = Hooks()
+    monkeypatch.setattr(hooks, "take_mail", broken)
+    out = turn(tmp_path, hooks)
+    assert (out.kind, out.text) == ("error", "runner error: disk gone")
+    assert sdk.log == ["close"]
+
+
+def test_poller_stops_before_close(tmp_path: Path, sdk: type[SDK]):
+    """After finish, no hook runs: the core holds the lock from finish until the client closed."""
+    hooks = Hooks()
+    out = turn(tmp_path, hooks)
+    assert out.text == "REPORT go"
+    assert hooks.events[-1] == "finish" and sdk.log == ["close"]

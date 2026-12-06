@@ -3,7 +3,8 @@
 import os
 import re
 import time
-from dataclasses import dataclass
+from contextlib import ExitStack
+from dataclasses import dataclass, field
 from importlib.resources import files
 from pathlib import Path
 
@@ -17,6 +18,9 @@ QUESTION_MARKER = re.compile(r"^Q:", re.MULTILINE)
 
 STOP_WAIT = 5.0  # seconds that `stop` waits for the runner before it kills it
 STOP_POLL = 0.1
+CRASHED = "the runner had crashed; the turn ended without a result"
+
+Runner = tuple[int | None, str | None]  # (pid, host) of a runner, as exec.json stores them
 
 
 def spawn(exec_id: str, backend: str, model: str, max_turns: int, brief: str, agent: str | None = None) -> None:
@@ -32,6 +36,7 @@ def spawn(exec_id: str, backend: str, model: str, max_turns: int, brief: str, ag
     record = ExecRecord(
         backend, model, max_turns, str(Path.cwd()), pid=os.getpid(), host=procs.hostname(), agent=agent
     )
+    procs.write_heartbeat(folder)  # before exec.json exists, so no reader sees `running` without a heartbeat
     state.write_exec(folder, record)
     _run_and_print(exec_id, folder, record, brief)
 
@@ -54,26 +59,39 @@ def send(exec_id: str, message: str, now: bool = False) -> None:
             procs.kill_marked(exec_id)  # the dead runner may have left its CLI running
         state.take_mail(folder)  # entries left by a dead runner belong to no turn
         record.state, record.pid, record.host, record.pending_questions = "running", os.getpid(), procs.hostname(), []
+        procs.write_heartbeat(folder)
         state.write_exec(folder, record)
     print("started a new turn" + (f"; logged {', '.join(ids)}" if ids else ""))
     _run_and_print(exec_id, folder, record, message)
 
 
 def stop(exec_id: str) -> None:
-    """Stop the running turn (P2.8): ask the runner through the mailbox, kill it after STOP_WAIT."""
+    """Stop the running turn (P2.8); print the header, then the result text when this call ended the turn."""
     folder = state.existing_exec_dir(exec_id)
+    text = _stop(exec_id, folder)
+    print(_header(exec_id, state.read_exec(folder)))
+    if text:
+        print(text)
+
+
+def _stop(exec_id: str, folder: Path) -> str | None:
+    """Ask the runner to stop through the mailbox, kill it after STOP_WAIT; return the text to print, if any.
+
+    A crashed runner (state `running`, runner dead) gets the state `error` at once.
+    """
     with file_lock(folder / "lock"):
         record = state.read_exec(folder)
-        running = effective_state(folder, record) == "running"
-        if running:
-            state.append_mail(folder, {"kind": "stop"})
-    if running:
-        _wait_not_running(folder)
-        _kill_runner(exec_id, folder)  # does nothing when the runner already stored a final state
-    record = state.read_exec(folder)
-    print(_header(exec_id, record))
-    if running and record.state == "stopped":
-        print("STOPPED")
+        if record.state != "running":
+            return None
+        if not procs.runner_alive(folder, record.pid, record.host):
+            return _end_dead_turn(exec_id, folder, record, TurnResult("error", CRASHED, None))
+        state.append_mail(folder, {"kind": "stop"})
+    seen = (record.pid, record.host)
+    _wait_not_running(folder, seen)
+    killed = _kill_runner(exec_id, folder, seen)
+    if killed:
+        return killed
+    return "STOPPED" if state.read_exec(folder).state == "stopped" else None
 
 
 def allow(exec_id: str, rule: str) -> None:
@@ -97,27 +115,46 @@ def effective_state(folder: Path, record: ExecRecord) -> State:
     return record.state
 
 
-def _wait_not_running(folder: Path) -> None:
-    """Poll exec.json until the state leaves `running` or the runner dies, at most STOP_WAIT seconds."""
+def _wait_not_running(folder: Path, seen: Runner) -> None:
+    """Poll exec.json, at most STOP_WAIT seconds, while the runner `seen` still runs the turn."""
     deadline = time.monotonic() + STOP_WAIT
-    while time.monotonic() < deadline and effective_state(folder, state.read_exec(folder)) == "running":
+    while time.monotonic() < deadline and _still_running(folder, seen):
         time.sleep(STOP_POLL)
 
 
-def _kill_runner(exec_id: str, folder: Path) -> None:
-    """Under the lock, kill a runner that is still running (or mark a dead one), and store STOPPED.
+def _still_running(folder: Path, seen: Runner) -> bool:
+    """True while exec.json says `running` with the runner `seen`, and that runner is alive."""
+    record = state.read_exec(folder)
+    return record.state == "running" and (record.pid, record.host) == seen and procs.runner_alive(folder, *seen)
 
-    Also kills the marked CLI processes, which survive a dead runner.
+
+def _kill_runner(exec_id: str, folder: Path, seen: Runner) -> str | None:
+    """Under the lock, kill the runner `seen` if it still runs the turn, store STOPPED, and return the text to print.
+
+    Return None when the turn ended or a newer turn runs. A live runner on another
+    host cannot be killed from here: raise, and leave the state as it is.
     """
     with file_lock(folder / "lock"):
         record = state.read_exec(folder)
-        if record.state != "running":
-            return  # the runner finished between the wait and the lock
-        if procs.runner_alive(folder, record.pid, record.host) and record.host == procs.hostname():
+        if record.state != "running" or (record.pid, record.host) != seen:
+            return None
+        alive = procs.runner_alive(folder, record.pid, record.host)
+        if alive and record.host != procs.hostname():
+            raise state.SubexError(f"the runner on host {record.host} could not be stopped from here")
+        if alive:
             procs.kill_tree(record.pid)
-        procs.kill_marked(exec_id)
-        state.take_mail(folder)
-        _store(folder, record, TurnResult("stopped", "STOPPED", None))
+        return _end_dead_turn(exec_id, folder, record, TurnResult("stopped", "STOPPED", None))
+
+
+def _end_dead_turn(exec_id: str, folder: Path, record: ExecRecord, result: TurnResult) -> str:
+    """Kill the marked CLI processes, empty the mailbox, store `result`; return its text with the dropped messages.
+
+    The caller holds the lock. The marked CLI survives a dead runner, so it must go before a turn resumes the session.
+    """
+    procs.kill_marked(exec_id)
+    steers = [m for m in state.take_mail(folder) if m["kind"] == "steer"]
+    _store(folder, record, result)
+    return result.text + _dropped_note(steers)
 
 
 @dataclass
@@ -125,8 +162,11 @@ class _Turn:
     """The core side of one running turn: the hooks a backend calls (TurnHooks)."""
 
     folder: Path
+    stopping: bool = False  # a stop entry was taken; steers after it are dropped
+    dropped: list[MailEntry] = field(default_factory=list)  # queued steers that no turn will see
+    result: TurnResult | None = None  # the final result, set by finish
     record: ExecRecord | None = None  # set once the result is stored
-    result: TurnResult | None = None
+    lock: ExitStack = field(default_factory=ExitStack)  # the executor lock, held from finish until store
 
     def on_session(self, session_id: str) -> None:
         """Store the backend session id in exec.json at once."""
@@ -136,24 +176,45 @@ class _Turn:
             state.write_exec(self.folder, record)
 
     def take_mail(self) -> list[MailEntry]:
-        """Read and empty the mailbox under the executor lock."""
-        with file_lock(self.folder / "lock"):
-            return state.take_mail(self.folder)
-
-    def finish(self, result: TurnResult, force: bool = False) -> list[MailEntry]:
-        """Under the lock: return the waiting steers, or store `result` and return [].
-
-        A stop result, a stop entry, or `force` stores the result and drops the steers: a stop wins.
-        """
+        """Read and empty the mailbox under the executor lock; drop the steers that come after a stop."""
         with file_lock(self.folder / "lock"):
             mail = state.take_mail(self.folder)
+        return [entry for entry in mail if self._admit(entry)]
+
+    def _admit(self, entry: MailEntry) -> bool:
+        """Pass an entry on, except a steer after a stop: record that one as dropped (a stop wins)."""
+        if entry["kind"] == "stop":
+            self.stopping = True
+        elif self.stopping:
+            self.dropped.append(entry)
+            return False
+        return True
+
+    def finish(self, result: TurnResult, force: bool = False) -> list[MailEntry]:
+        """Under the lock: return the waiting steers; or take `result` as final, keep the lock, and return [].
+
+        A stop (a stopped result, a stop entry, an earlier stop) or `force` makes the
+        result final and drops the steers. The lock stays held until `store`, so a
+        `send` sees the final state only after the backend closed its client.
+        """
+        with ExitStack() as lock:
+            lock.enter_context(file_lock(self.folder / "lock"))
+            mail = state.take_mail(self.folder)
             steers = [m for m in mail if m["kind"] == "steer"]
-            final = force or result.kind == "stopped" or len(steers) < len(mail)
+            final = force or self.stopping or result.kind == "stopped" or len(steers) < len(mail)
             if steers and not final:
                 return steers
-            self.record = _store(self.folder, state.read_exec(self.folder), result)
             self.result = result
+            self.dropped += steers
+            self.lock = lock.pop_all()
         return []
+
+    def store(self, fallback: TurnResult) -> None:
+        """Store the final result and release the lock; finish with `fallback` first if the backend never did."""
+        if self.result is None:
+            self.finish(fallback, force=True)
+        with self.lock:
+            self.record = _store(self.folder, state.read_exec(self.folder), self.result)
 
 
 def _run_and_print(exec_id: str, folder: Path, record: ExecRecord, message: str) -> None:
@@ -163,11 +224,20 @@ def _run_and_print(exec_id: str, folder: Path, record: ExecRecord, message: str)
     log_path = state.session_dir(state.split_exec_id(exec_id)[0]) / "log.md"
     run_turn = BACKENDS[record.backend]
     turn = _Turn(folder)
-    result = run_turn(record, message, folder, scratch, system_append(log_path, scratch), turn)
-    if turn.result is None:  # the backend failed before it called finish
-        turn.finish(result, force=True)
+    try:
+        result = run_turn(record, message, folder, scratch, system_append(log_path, scratch), turn)
+    except Exception as e:  # the state must never stay `running`
+        result = TurnResult("error", f"runner error: {e}", None)
+    turn.store(result)
     print(_header(exec_id, turn.record))
-    print(turn.result.text)
+    print(turn.result.text + _dropped_note(turn.dropped))
+
+
+def _dropped_note(steers: list[MailEntry]) -> str:
+    """Return the lines that list queued messages that no turn saw, or ""."""
+    if not steers:
+        return ""
+    return "\n\nDropped messages:\n" + "\n".join(f"- {s['text']}" for s in steers)
 
 
 def _header(exec_id: str, record: ExecRecord) -> str:

@@ -3,10 +3,10 @@
 import asyncio
 import json
 import warnings
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Coroutine
 from dataclasses import dataclass, field, fields, is_dataclass
 from pathlib import Path
-from typing import Any, TextIO
+from typing import Any, NoReturn, TextIO
 from uuid import uuid4
 
 from claude_agent_sdk import (
@@ -57,12 +57,14 @@ class _Tracker:
     send, with our uuid, when it takes the message in. The turn is over when every
     sent message was echoed and a ResultMessage came after the last echo. This
     covers a steer that starts its own CLI turn and an extra result before the
-    real answer (after resume).
+    real answer (after resume). The error result of a turn that a --now interrupt
+    ended never counts, whether it comes before or after the echo of the new message.
     """
 
     unechoed: set[str] = field(default_factory=set)
     answered: bool = False
     stopping: bool = False
+    interrupted: int = 0  # error results still owed by turns that a --now interrupt ended
     result: ResultMessage | None = None
 
     def expect(self) -> str:
@@ -77,13 +79,33 @@ class _Tracker:
         self.unechoed.clear()
         self.answered = False
 
+    def redirect(self) -> str:
+        """Register a --now message: forget the obsolete messages, owe one error result; return the uuid."""
+        self.supersede()
+        self.interrupted += 1
+        return self.expect()
+
     def observe(self, msg: Message) -> None:
         """Count an echo of one of our messages, or a result."""
         if isinstance(msg, UserMessage) and msg.uuid in self.unechoed:
             self.unechoed.discard(msg.uuid)
             self.answered = False
-        elif isinstance(msg, ResultMessage):
+        elif isinstance(msg, ResultMessage) and not self._superseded(msg):
             self.result, self.answered = msg, True
+
+    def _superseded(self, msg: ResultMessage) -> bool:
+        """True for an owed error result of an interrupted turn; count it once.
+
+        Any other result means that the interrupted turn ended by itself, so no
+        error result is owed any more. A stop needs its error result, so none is skipped.
+        """
+        if msg.subtype != "error_during_execution" or self.stopping:
+            self.interrupted = 0
+            return False
+        if not self.interrupted:
+            return False
+        self.interrupted -= 1
+        return True
 
     def done(self) -> bool:
         """True when every sent message was echoed and a result came after the last echo."""
@@ -119,11 +141,25 @@ async def _run(
         options = build_options(record, scratch, system_append, state.read_allow(exec_dir), exec_id)
         async with ClaudeSDKClient(options) as client:
             await _send(client, message, tracker.expect())
-            poller = asyncio.create_task(_poll(client, tracker, hooks, exec_dir))
-            try:
-                return await _read(client, tracker, hooks, progress, transcript)
-            finally:
-                poller.cancel()
+            return await _race(
+                _read(client, tracker, hooks, progress, transcript), _poll(client, tracker, hooks, exec_dir)
+            )
+
+
+async def _race(reader: Coroutine[Any, Any, TurnResult], poller: Coroutine[Any, Any, NoReturn]) -> TurnResult:
+    """Run the reader and the poller; return the reader's result, or raise the poller's error at once.
+
+    Both tasks are over when this returns. So no hook runs while the client closes,
+    when the core may hold the executor lock (a second flock in one process blocks).
+    """
+    read, poll = asyncio.create_task(reader), asyncio.create_task(poller)
+    try:
+        await asyncio.wait([read, poll], return_when=asyncio.FIRST_COMPLETED)
+        return read.result() if read.done() else poll.result()
+    finally:
+        read.cancel()
+        poll.cancel()
+        await asyncio.gather(read, poll, return_exceptions=True)
 
 
 async def _read(
@@ -137,15 +173,15 @@ async def _read(
         if not tracker.done():
             continue
         result = _turn_result(tracker.result, progress, tracker.stopping)
-        steers = hooks.finish(result)
+        steers = hooks.finish(result, force=tracker.stopping)
         if not steers:
             return result
         for entry in steers:
-            await _apply(client, tracker, entry)
+            await _send(client, entry["text"], tracker.expect())  # the CLI turn is over: `now` has nothing to interrupt
     return TurnResult("error", "the turn ended without a result", progress.session_id)
 
 
-async def _poll(client: ClaudeSDKClient, tracker: _Tracker, hooks: TurnHooks, exec_dir: Path) -> None:
+async def _poll(client: ClaudeSDKClient, tracker: _Tracker, hooks: TurnHooks, exec_dir: Path) -> NoReturn:
     """Every POLL_SECONDS, drain the mailbox and act on each entry; every HEARTBEAT_EVERY, write the heartbeat."""
     beat = asyncio.get_running_loop().time()
     while True:
@@ -164,15 +200,14 @@ async def _apply(client: ClaudeSDKClient, tracker: _Tracker, entry: MailEntry) -
     between taking a steer from the mailbox and sending it.
     """
     if tracker.stopping:
-        return  # a stop wins over later steers
+        return  # a stop wins over later steers; the core lists them as dropped
     if entry["kind"] == "stop":
         tracker.stopping = True
         tracker.supersede()
         await client.interrupt()
         return
     if entry.get("now"):
-        tracker.supersede()
-        uid = tracker.expect()
+        uid = tracker.redirect()
         await client.interrupt()
     else:
         uid = tracker.expect()

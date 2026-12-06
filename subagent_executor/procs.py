@@ -26,8 +26,10 @@ def runner_alive(folder: Path, pid: int | None, host: str | None) -> bool:
 
 
 def write_heartbeat(folder: Path) -> None:
-    """Write the current time into `<folder>/heartbeat`."""
-    (folder / "heartbeat").write_text(str(time.time()))
+    """Write the current time into `<folder>/heartbeat` atomically, so a reader never sees a partial write."""
+    tmp = folder / "heartbeat.tmp"
+    tmp.write_text(str(time.time()))
+    tmp.replace(folder / "heartbeat")
 
 
 def heartbeat_fresh(folder: Path) -> bool:
