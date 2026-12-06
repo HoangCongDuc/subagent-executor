@@ -3,7 +3,12 @@
 import os
 import signal
 import socket
+import time
 from pathlib import Path
+
+HEARTBEAT_EVERY = 2.0  # seconds between two heartbeats of a runner
+HEARTBEAT_MAX_AGE = 15.0  # a runner on another host is dead when its heartbeat is older
+EXEC_ENV = "SUBEX_EXEC"  # env var that marks the CLI process of an executor, and so its children
 
 
 def hostname() -> str:
@@ -11,9 +16,29 @@ def hostname() -> str:
     return socket.gethostname()
 
 
-def runner_alive(pid: int | None, host: str | None) -> bool:
-    """A runner is alive only when it ran on this host and its pid exists."""
-    return pid is not None and host == hostname() and pid_exists(pid)
+def runner_alive(folder: Path, pid: int | None, host: str | None) -> bool:
+    """Same host: the pid exists. Other host: the heartbeat in `folder` is young."""
+    if pid is None:
+        return False
+    if host == hostname():
+        return pid_exists(pid)
+    return heartbeat_fresh(folder)
+
+
+def write_heartbeat(folder: Path) -> None:
+    """Write the current time into `<folder>/heartbeat`."""
+    (folder / "heartbeat").write_text(str(time.time()))
+
+
+def heartbeat_fresh(folder: Path) -> bool:
+    """True when the heartbeat is younger than HEARTBEAT_MAX_AGE.
+
+    Reads the content, not the mtime, because NFS caches file attributes.
+    """
+    try:
+        return time.time() - float((folder / "heartbeat").read_text()) < HEARTBEAT_MAX_AGE
+    except (OSError, ValueError):
+        return False
 
 
 def pid_exists(pid: int) -> bool:
@@ -53,3 +78,23 @@ def kill_tree(pid: int) -> None:
             os.kill(target, signal.SIGKILL)
         except ProcessLookupError:
             pass
+
+
+def kill_marked(exec_id: str) -> None:
+    """SIGKILL every process of the current user whose environment holds `SUBEX_EXEC=<exec_id>`.
+
+    This reaches an orphan CLI and its children after a runner crash. The entry is
+    matched whole (NUL-terminated), so `s1.A` does not match `s1.AB`.
+    """
+    entry = f"{EXEC_ENV}={exec_id}".encode() + b"\0"
+    for environ in Path("/proc").glob("[0-9]*/environ"):
+        pid = int(environ.parent.name)
+        try:
+            marked = entry in environ.read_bytes()
+        except OSError:
+            continue  # exited, or owned by another user
+        if marked and pid != os.getpid():
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass

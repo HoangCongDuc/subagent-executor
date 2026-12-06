@@ -22,7 +22,17 @@ class ExecRecord:
     pid: int | None = None
     host: str | None = None
     pending_questions: list[str] = field(default_factory=list)
+    agent: str | None = None
     updated: str = ""
+
+
+@dataclass
+class AgentInfo:
+    """One line of `subex agents`: the name, where it comes from, and a description."""
+
+    name: str
+    source: Literal["built-in", "user", "project"]
+    description: str
 
 
 @dataclass
@@ -62,6 +72,9 @@ class TurnHooks(Protocol):
     def finish(self, result: TurnResult) -> list[MailEntry]:
         """Under the lock: store `result` and return [] if no steer waits; else return the steers."""
 
+
+# list_agents(cwd) -> every agent that a spawn with --agent can name
+ListAgents = Callable[[Path], list[AgentInfo]]
 
 # run_turn(record, message, exec_dir, scratch, system_append, hooks) -> TurnResult
 RunTurn = Callable[[ExecRecord, str, Path, Path, str, TurnHooks], TurnResult]

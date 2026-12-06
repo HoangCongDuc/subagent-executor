@@ -11,7 +11,7 @@ from types import SimpleNamespace
 import pytest
 
 from subagent_executor import executor, procs
-from subagent_executor.backends import BACKENDS
+from subagent_executor.backends.registry import BACKENDS
 from subagent_executor.cli import main
 from subagent_executor.executor import split_questions
 from subagent_executor.lock import file_lock
@@ -238,12 +238,65 @@ def test_send_after_crashed_runner(capsys, xdg, fake):
     assert mailbox(xdg, eid) == []
 
 
-def test_runner_on_other_host_counts_as_dead(capsys, xdg, fake):
+def test_runner_on_other_host_needs_heartbeat(capsys, xdg, fake):
     eid = spawned(capsys, fake)
+    sid = eid.split(".")[0]
     set_running(xdg, eid, os.getpid(), host="some-other-host")
-    assert run(capsys, "status", eid.split(".")[0])[0].split("\t")[1] == "error"
+    assert run(capsys, "status", sid)[0].split("\t")[1] == "error"  # no heartbeat
+    procs.write_heartbeat(xdg / sid / "A")
+    assert run(capsys, "status", sid)[0].split("\t")[1] == "running"
+    assert run(capsys, "send", eid, "steer")[0] == "queued into the running turn"
+    (xdg / sid / "A" / "heartbeat").write_text(str(time.time() - 16))
+    assert run(capsys, "status", sid)[0].split("\t")[1] == "error"
     fake.replies.append(done("REPORT"))
     assert run(capsys, "send", eid, "go on")[0] == "started a new turn"
+
+
+def test_send_kills_marked_after_dead_runner(capsys, xdg, fake, monkeypatch):
+    eid = spawned(capsys, fake)
+    killed: list[str] = []
+    monkeypatch.setattr(procs, "kill_marked", killed.append)
+    dead = subprocess.run([sys.executable, "-c", "import os; print(os.getpid())"], capture_output=True, text=True)
+    set_running(xdg, eid, int(dead.stdout))
+    fake.replies.extend([done("REPORT"), done("REPORT")])
+    run(capsys, "send", eid, "go on")
+    assert killed == [eid]
+    run(capsys, "send", eid, "again")  # the previous state was reported, not running
+    assert killed == [eid]
+
+
+def test_allow(capsys, xdg, fake):
+    eid = spawned(capsys, fake)
+    out = run(capsys, "allow", eid, "Bash(git push:*)")
+    assert out == [f"granted Bash(git push:*) to {eid}; applies from its next turn"]
+    run(capsys, "allow", eid, "Bash(git push:*)")
+    run(capsys, "allow", eid, "WebFetch")
+    sid, name = eid.split(".")
+    assert json.loads((xdg / sid / name / "allow.json").read_text()) == ["Bash(git push:*)", "WebFetch"]
+
+
+def test_allow_unknown_executor(capsys):
+    sid = new_session(capsys)
+    with pytest.raises(SystemExit):
+        main(["allow", f"{sid}.Z", "Read"])
+    assert "unknown executor" in capsys.readouterr().err
+
+
+def test_spawn_agent_stored(capsys, xdg, fake):
+    sid = new_session(capsys)
+    fake.replies.append(done("REPORT"))
+    run(capsys, "spawn", f"{sid}.A", "--model", "m", "--agent", "Explore", "x")
+    assert record(xdg, f"{sid}.A")["agent"] == "Explore"
+    assert fake.calls[0]["record"].agent == "Explore"
+
+
+def test_spawn_unknown_agent(capsys, xdg, fake):
+    sid = new_session(capsys)
+    with pytest.raises(SystemExit) as e:
+        main(["spawn", f"{sid}.A", "--model", "m", "--agent", "nope", "x"])
+    assert e.value.code == 1
+    assert "unknown agent: nope" in capsys.readouterr().err
+    assert not (xdg / sid / "A").exists()
 
 
 def test_stop_when_idle(capsys, xdg, fake):
@@ -308,7 +361,10 @@ def test_stop_kill_fallback(capsys, xdg, fake, monkeypatch):
     child = procs.descendants(proc.pid)[0]
     set_running(xdg, eid, proc.pid)
     monkeypatch.setattr(executor, "STOP_WAIT", 0.3)
+    marked: list[str] = []
+    monkeypatch.setattr(procs, "kill_marked", marked.append)
     assert run(capsys, "stop", eid) == [f"{eid} stopped turn 2", "STOPPED"]
+    assert marked == [eid]
     assert proc.wait(timeout=5) == -9
     assert not _alive(child)
     r = record(xdg, eid)

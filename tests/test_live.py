@@ -140,3 +140,46 @@ def test_crash_then_resume(work: Path, xdg: Path):
     out = subex(work, "send", f"{sid}.A", RECALL)
     assert out[:2] == ["started a new turn", f"{sid}.A reported turn 1"], out
     assert "GIRAFFE" in "\n".join(out[2:]), out
+
+
+def subex_with_agents(cwd: Path, agents_dir: Path, *args: str) -> list[str]:
+    """Run the CLI in a new process whose user agents folder is `agents_dir` (HOME stays, so the login works)."""
+    code = (
+        "import sys; from pathlib import Path; "
+        "from subagent_executor.backends.claude import profiles as agents; "
+        "agents.user_agents_dir = lambda: Path(sys.argv[1]); "
+        "from subagent_executor.cli import main; main(sys.argv[2:])"
+    )
+    out = subprocess.run(
+        [sys.executable, "-c", code, str(agents_dir), *args],
+        cwd=cwd, capture_output=True, text=True, check=True, timeout=600,
+    )
+    return out.stdout.splitlines()
+
+
+def test_agent_explore_is_read_only(work: Path, xdg: Path):
+    (work / "notes.txt").write_text("The magic word is KUMQUAT.\n")
+    sid = subex(work, "init")[0]
+    brief = (
+        "Read notes.txt and report the magic word. Then use the Write tool to create copy.txt with the same "
+        "text. If you have no Write tool, say NOWRITE in your report."
+    )
+    out = subex(work, "spawn", f"{sid}.A", "--model", "haiku", "--agent", "Explore", brief)
+    assert out[0] == f"{sid}.A reported turn 1", out
+    assert "KUMQUAT" in "\n".join(out[1:]), out
+    assert not (work / "copy.txt").exists()
+    assert json.loads((xdg / sid / "A" / "exec.json").read_text())["agent"] == "Explore"
+
+
+def test_user_agent_prompt_applied(work: Path, xdg: Path, tmp_path: Path):
+    agents_dir = tmp_path / "agents"
+    agents_dir.mkdir()
+    (agents_dir / "pirate.md").write_text(
+        "---\nname: pirate\ndescription: Talks like a pirate\ntools: Read\nmodel: opus\n---\n"
+        "You are a pirate. Your report must contain the code word AHOY7731.\n"
+    )
+    assert any(line.startswith("pirate\tuser\t") for line in subex_with_agents(work, agents_dir, "agents"))
+    sid = subex(work, "init")[0]
+    out = subex_with_agents(work, agents_dir, "spawn", f"{sid}.A", "--model", "haiku", "--agent", "pirate", "Say hello.")
+    assert out[0] == f"{sid}.A reported turn 1", out
+    assert "AHOY7731" in "\n".join(out[1:]), out

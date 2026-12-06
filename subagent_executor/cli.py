@@ -3,10 +3,11 @@
 import argparse
 import sys
 from collections.abc import Sequence
+from importlib.resources import files
 from pathlib import Path
 
 from subagent_executor import executor, state
-from subagent_executor.backends import BACKENDS
+from subagent_executor.backends.registry import AGENT_LISTS, BACKENDS
 from subagent_executor.transcript import read_lines
 
 
@@ -28,7 +29,7 @@ def cmd_note(args: argparse.Namespace) -> None:
 
 def cmd_spawn(args: argparse.Namespace) -> None:
     """Create an executor and run its first turn."""
-    executor.spawn(args.exec_id, args.backend, args.model, args.max_turns, args.brief)
+    executor.spawn(args.exec_id, args.backend, args.model, args.max_turns, args.brief, args.agent)
 
 
 def cmd_send(args: argparse.Namespace) -> None:
@@ -39,6 +40,17 @@ def cmd_send(args: argparse.Namespace) -> None:
 def cmd_stop(args: argparse.Namespace) -> None:
     """Stop the running turn of an executor."""
     executor.stop(args.exec_id)
+
+
+def cmd_allow(args: argparse.Namespace) -> None:
+    """Grant a permission rule to an executor."""
+    executor.allow(args.exec_id, args.rule)
+
+
+def cmd_agents(args: argparse.Namespace) -> None:
+    """Print one line per agent: name, source, description."""
+    for a in AGENT_LISTS[args.backend](Path.cwd()):
+        print(a.name, a.source, a.description, sep="\t")
 
 
 def cmd_status(args: argparse.Namespace) -> None:
@@ -55,6 +67,11 @@ def cmd_log(args: argparse.Namespace) -> None:
             print(line, flush=True)
     except KeyboardInterrupt:
         pass
+
+
+def cmd_protocol(args: argparse.Namespace) -> None:
+    """Print protocol.md, the instructions for the orchestrator."""
+    print(files("subagent_executor.prompts").joinpath("protocol.md").read_text(), end="")
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -79,6 +96,7 @@ def build_parser() -> argparse.ArgumentParser:
     spawn.add_argument("--backend", choices=sorted(BACKENDS), default="claude")
     spawn.add_argument("--model", required=True)
     spawn.add_argument("--max-turns", type=int, default=200)
+    spawn.add_argument("--agent", help="agent name; see `subex agents`")
     spawn.add_argument("brief")
     spawn.set_defaults(func=cmd_spawn)
 
@@ -92,6 +110,15 @@ def build_parser() -> argparse.ArgumentParser:
     stop.add_argument("exec_id")
     stop.set_defaults(func=cmd_stop)
 
+    allow = sub.add_parser("allow", help="grant a permission rule from the next turn")
+    allow.add_argument("exec_id")
+    allow.add_argument("rule", help='e.g. "Bash(git push:*)"')
+    allow.set_defaults(func=cmd_allow)
+
+    agents = sub.add_parser("agents", help="list the agents that spawn --agent accepts")
+    agents.add_argument("--backend", choices=sorted(BACKENDS), default="claude")
+    agents.set_defaults(func=cmd_agents)
+
     status = sub.add_parser("status", help="one line per executor")
     status.add_argument("session")
     status.set_defaults(func=cmd_status)
@@ -100,6 +127,9 @@ def build_parser() -> argparse.ArgumentParser:
     log.add_argument("exec_id")
     log.add_argument("-f", "--follow", action="store_true")
     log.set_defaults(func=cmd_log)
+
+    protocol = sub.add_parser("protocol", help="print the instructions for the orchestrator")
+    protocol.set_defaults(func=cmd_protocol)
     return parser
 
 

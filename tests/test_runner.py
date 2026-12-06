@@ -5,7 +5,15 @@ from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any
 
-from claude_agent_sdk import AssistantMessage, ResultMessage, SystemMessage, TextBlock, UserMessage
+import pytest
+from claude_agent_sdk import (
+    AssistantMessage,
+    ResultMessage,
+    SystemMessage,
+    TextBlock,
+    ToolPermissionContext,
+    UserMessage,
+)
 
 from subagent_executor.backends.claude import runner
 from subagent_executor.records import ExecRecord, MailEntry, TurnResult
@@ -24,6 +32,38 @@ def test_options(tmp_path: Path):
     assert opts.add_dirs == [tmp_path / "sc"]
     assert opts.env == {"TMPDIR": str(tmp_path / "sc")}
     assert opts.extra_args == {"replay-user-messages": None}
+    assert (opts.allowed_tools, opts.can_use_tool, opts.agents) == ([], runner.deny_call, {})
+
+
+def test_options_agent_allow_and_marker(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    (tmp_path / "home" / ".claude" / "agents").mkdir(parents=True)
+    (tmp_path / "home" / ".claude" / "agents" / "rev.md").write_text("---\ndescription: d\n---\nBe a reviewer.")
+    rec = ExecRecord("claude", "haiku", 7, "/work", agent="Explore")
+    opts = runner.build_options(rec, tmp_path, "A", ["Bash(git push:*)"], "s1.A")
+    assert opts.extra_args == {"replay-user-messages": None, "agent": "Explore"}
+    assert opts.allowed_tools == ["Bash(git push:*)"]
+    assert opts.env["SUBEX_EXEC"] == "s1.A"
+    assert opts.agents["rev"].prompt == "Be a reviewer."
+
+
+def test_deny_call_message():
+    deny = asyncio.run(runner.deny_call("Bash", {"command": "git push"}, ToolPermissionContext()))
+    assert (deny.behavior, deny.interrupt) == ("deny", False)
+    assert "tool Bash" in deny.message and "orchestrator" in deny.message and "Bash(git push:*)" in deny.message
+
+
+def test_poll_writes_heartbeat(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(runner, "POLL_SECONDS", 0.01)
+    monkeypatch.setattr(runner.procs, "HEARTBEAT_EVERY", 0.05)
+
+    async def go() -> None:
+        poller = asyncio.create_task(runner._poll(None, runner._Tracker(), Hooks(), tmp_path))
+        await asyncio.sleep(0.2)
+        poller.cancel()
+
+    asyncio.run(go())
+    assert runner.procs.heartbeat_fresh(tmp_path)
 
 
 def test_env_with_token(tmp_path: Path):

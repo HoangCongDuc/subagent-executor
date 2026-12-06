@@ -155,6 +155,23 @@ def scratch_dir(exec_id: str) -> Path:
     return (Path(scratch) if scratch else folder / "scratch") / name
 
 
+def read_allow(folder: Path) -> list[str]:
+    """Return the permission rules granted to an executor (`allow.json`), or []."""
+    path = folder / "allow.json"
+    return json.loads(path.read_text()) if path.is_file() else []
+
+
+def add_allow(folder: Path, rule: str) -> None:
+    """Add a rule to `allow.json` under the executor lock; a rule that is already there stays once."""
+    with file_lock(folder / "lock"):
+        rules = read_allow(folder)
+        if rule in rules:
+            return
+        tmp = folder / "allow.json.tmp"
+        tmp.write_text(json.dumps([*rules, rule], indent=2) + "\n")
+        tmp.replace(folder / "allow.json")
+
+
 def append_mail(folder: Path, entry: MailEntry) -> None:
     """Append one entry to the mailbox of an executor. The caller holds the executor lock."""
     with (folder / "mailbox.jsonl").open("a") as f:

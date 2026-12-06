@@ -1,0 +1,5 @@
+{
+  "name": "subagent-executor",
+  "version": "0.1.0",
+  "description": "Delegate work to executor agents with the subex command."
+}

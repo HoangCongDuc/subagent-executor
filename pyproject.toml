@@ -3,11 +3,15 @@ name = "subagent-executor"
 version = "0.1.0"
 description = "Run executor subagents from an orchestrator session."
 requires-python = ">=3.10"
-dependencies = ["claude-agent-sdk>=0.2.190"]
+dependencies = [
+    "claude-agent-sdk>=0.2.190",
+    "pyyaml>=6.0.4",
+]
 
 [project.scripts]
 subagent-executor = "subagent_executor.cli:main"
 subex = "subagent_executor.cli:main"
+subagent-executor-claude-helper = "subagent_executor.backends.claude.helper:main"
 
 [dependency-groups]
 dev = ["pytest"]

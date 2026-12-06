@@ -17,7 +17,7 @@ Ask only in these cases:
 - The facts contradict the task.
 - The next step needs a decision that the task does not cover.
 - The next step cannot be undone.
-- A tool call was blocked, and you need a permission for it.
+- A tool call was blocked, and you need a permission for it. Name the tool and the exact permission rule that you need, for example `Bash(git push:*)`.
 
 In all other cases, continue, and list your assumptions in the report.
 

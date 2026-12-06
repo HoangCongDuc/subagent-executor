@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import warnings
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, field, fields, is_dataclass
 from pathlib import Path
@@ -10,20 +11,34 @@ from uuid import uuid4
 
 from claude_agent_sdk import (
     AssistantMessage,
+    CanUseToolShadowedWarning,
     ClaudeAgentOptions,
     ClaudeSDKClient,
     Message,
+    PermissionResultDeny,
     ResultMessage,
     SystemMessage,
     TextBlock,
+    ToolPermissionContext,
     UserMessage,
 )
 
+from subagent_executor import procs, state
+from subagent_executor.backends.claude.profiles import user_agent_definitions
 from subagent_executor.records import ExecRecord, MailEntry, TurnHooks, TurnResult
 from subagent_executor.state import config_dir
 
 
 POLL_SECONDS = 0.3
+
+# A grant such as `WebFetch` allows a whole tool, so the SDK warns that can_use_tool never sees it. That is intended.
+warnings.filterwarnings("ignore", category=CanUseToolShadowedWarning)
+
+DENY_MESSAGE = (
+    "This call needs a permission that you do not have: tool {tool}. Do not retry it and do not look for a way "
+    "around it. End your turn with a QUESTION that asks the orchestrator for the permission. Name the tool and "
+    "the exact permission rule that you need, for example Bash(git push:*)."
+)
 
 
 @dataclass
@@ -99,9 +114,12 @@ async def _run(
     tracker = _Tracker()
     with (exec_dir / "transcript.jsonl").open("a") as transcript:
         _write(transcript, {"_type": "Prompt", "content": message})
-        async with ClaudeSDKClient(build_options(record, scratch, system_append)) as client:
+        procs.write_heartbeat(exec_dir)
+        exec_id = f"{exec_dir.parent.name}.{exec_dir.name}"
+        options = build_options(record, scratch, system_append, state.read_allow(exec_dir), exec_id)
+        async with ClaudeSDKClient(options) as client:
             await _send(client, message, tracker.expect())
-            poller = asyncio.create_task(_poll(client, tracker, hooks))
+            poller = asyncio.create_task(_poll(client, tracker, hooks, exec_dir))
             try:
                 return await _read(client, tracker, hooks, progress, transcript)
             finally:
@@ -127,10 +145,14 @@ async def _read(
     return TurnResult("error", "the turn ended without a result", progress.session_id)
 
 
-async def _poll(client: ClaudeSDKClient, tracker: _Tracker, hooks: TurnHooks) -> None:
-    """Every POLL_SECONDS, drain the mailbox and act on each entry."""
+async def _poll(client: ClaudeSDKClient, tracker: _Tracker, hooks: TurnHooks, exec_dir: Path) -> None:
+    """Every POLL_SECONDS, drain the mailbox and act on each entry; every HEARTBEAT_EVERY, write the heartbeat."""
+    beat = asyncio.get_running_loop().time()
     while True:
         await asyncio.sleep(POLL_SECONDS)
+        if (now := asyncio.get_running_loop().time()) - beat >= procs.HEARTBEAT_EVERY:
+            procs.write_heartbeat(exec_dir)
+            beat = now
         for entry in hooks.take_mail():
             await _apply(client, tracker, entry)
 
@@ -167,8 +189,21 @@ async def _send(client: ClaudeSDKClient, text: str, uid: str) -> None:
     await client.query(one())
 
 
-def build_options(record: ExecRecord, scratch: Path, system_append: str) -> ClaudeAgentOptions:
-    """Build SDK options: preset prompt + appended protocol, project/local settings, auto mode."""
+async def deny_call(tool_name: str, tool_input: dict[str, Any], context: ToolPermissionContext) -> PermissionResultDeny:
+    """Deny every call that reaches the callback and tell the executor to ask the orchestrator (P4.4)."""
+    return PermissionResultDeny(message=DENY_MESSAGE.format(tool=tool_name), interrupt=False)
+
+
+def build_options(
+    record: ExecRecord, scratch: Path, system_append: str, allow: list[str] | None = None, exec_id: str | None = None
+) -> ClaudeAgentOptions:
+    """Build SDK options: preset prompt + appended protocol, project/local settings, auto mode.
+
+    `allow` holds the granted rules (P4.4). User agents go in `agents`, because the user setting source does not load (P5.2).
+    """
+    extra_args: dict[str, str | None] = {"replay-user-messages": None}
+    if record.agent:
+        extra_args["agent"] = record.agent
     return ClaudeAgentOptions(
         system_prompt={"type": "preset", "preset": "claude_code", "append": system_append},
         setting_sources=["project", "local"],
@@ -178,14 +213,19 @@ def build_options(record: ExecRecord, scratch: Path, system_append: str) -> Clau
         cwd=record.cwd,
         resume=record.backend_session_id,
         add_dirs=[scratch],
-        env=build_env(scratch),
-        extra_args={"replay-user-messages": None},
+        env=build_env(scratch, exec_id),
+        extra_args=extra_args,
+        allowed_tools=allow or [],
+        can_use_tool=deny_call,
+        agents=user_agent_definitions(),
     )
 
 
-def build_env(scratch: Path) -> dict[str, str]:
-    """Set TMPDIR to the scratch folder, and pass the stored OAuth token when the file exists."""
+def build_env(scratch: Path, exec_id: str | None = None) -> dict[str, str]:
+    """Set TMPDIR to the scratch folder, mark the CLI with the executor id, and pass the stored OAuth token if any."""
     env = {"TMPDIR": str(scratch)}
+    if exec_id:
+        env[procs.EXEC_ENV] = exec_id
     token = config_dir() / "oauth_token"
     if token.is_file():
         env["CLAUDE_CODE_OAUTH_TOKEN"] = token.read_text().strip()
