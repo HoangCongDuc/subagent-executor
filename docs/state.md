@@ -33,7 +33,7 @@ The root is `${XDG_STATE_HOME:-~/.local/state}/subagent-executor/`.
 ### Executor files
 
 - **`exec.json`**: the executor record: backend, model, agent, working folder, SDK session id, state, turn count, runner pid and host, and the questions that wait for an answer. The core rewrites it whole (through a temp file) under the lock.
-- **`transcript.jsonl`**: every raw SDK message, one JSON object per line, plus one line per user message that subex sent. `subex log` reads it.
+- **`transcript.jsonl`**: every raw SDK message, one JSON object per line, plus one `Prompt` line with the message that starts each turn. Steers appear through the CLI's echo of each user message. `subex log` reads it.
 - **`mailbox.jsonl`**: the entries that `send` and `stop` leave for a running turn: steers and stops. The runner empties it.
 - **`allow.json`**: the permission rules that `subex allow` granted. The runner passes them at the start of every turn.
 - **`heartbeat`**: the time of the runner's last sign of life, written about every 2 s. Only a reader on another host uses it.
