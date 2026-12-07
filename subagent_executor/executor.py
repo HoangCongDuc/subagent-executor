@@ -275,10 +275,6 @@ def split_questions(text: str) -> list[str]:
 
 
 def system_append(log_path: Path, scratch: Path) -> str:
-    """Return the text appended to the system prompt: the filled protocol, then executor.md."""
-    prompts = files("subagent_executor") / "prompts"
-    protocol = (prompts / "executor-protocol.md").read_text()
-    protocol = protocol.replace("{log_path}", str(log_path)).replace("{scratch}", str(scratch))
-    user_file = state.config_dir() / "executor.md"
-    executor = user_file.read_text() if user_file.is_file() else (prompts / "executor.md").read_text()
-    return f"{protocol}\n{executor}"
+    """Return the text appended to the system prompt: the protocol with the log and scratch paths filled in."""
+    protocol = (files("subagent_executor") / "prompts" / "executor-protocol.md").read_text()
+    return protocol.replace("{log_path}", str(log_path)).replace("{scratch}", str(scratch))

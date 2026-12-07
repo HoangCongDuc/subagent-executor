@@ -39,8 +39,7 @@ A core module imports only modules in the rows below it. The arrows and the note
 ## Prompts (`subagent_executor/prompts/`)
 
 - **`protocol.md`**: the instructions for the orchestrator. `subex protocol` prints it.
-- **`executor-protocol.md`**: the fixed rules for every executor: when to ask, the QUESTION and REPORT format, the log, and the scratch folder.
-- **`executor.md`**: the default user rules for executors. A file in `~/.config/subagent-executor/` can replace it.
+- **`executor-protocol.md`**: the fixed rules for every executor: the executor role, when to ask, the QUESTION and REPORT format, the report rules, the log, and the scratch folder.
 
 ## Backend `claude` (`subagent_executor/backends/claude/`)
 

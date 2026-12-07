@@ -53,7 +53,10 @@ def tool_list(tools: str | list[str] | None) -> list[str] | None:
 
 
 def user_agent_definitions() -> dict[str, AgentDefinition]:
-    """Build SDK definitions from the user agent files, without `model` and `permissionMode` (P5.2)."""
+    """Build SDK definitions from the user agent files, without `model` and `permissionMode` (P5.2).
+
+    These definitions override the file agents of the same name, which Claude Code also loads.
+    """
     return {
         name: AgentDefinition(
             description=str(front.get("description", "")), prompt=body, tools=tool_list(front.get("tools"))

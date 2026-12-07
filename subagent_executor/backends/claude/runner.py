@@ -48,6 +48,10 @@ BLOCKED_TOOLS = [
     "Workflow",
     "PublishPlugin",
     "ShareOnboardingGuide",
+    # No nested subex executors: an executor never needs the CLI.
+    "Bash(subex:*)",
+    "Bash(subagent-executor:*)",
+    "Bash(subagent-executor-claude-helper:*)",
 ]
 
 # A grant such as `WebFetch` allows a whole tool, so the SDK warns that can_use_tool never sees it. That is intended.
@@ -251,16 +255,17 @@ async def deny_call(tool_name: str, tool_input: dict[str, Any], context: ToolPer
 def build_options(
     record: ExecRecord, scratch: Path, system_append: str, allow: list[str] | None = None, exec_id: str | None = None
 ) -> ClaudeAgentOptions:
-    """Build SDK options: preset prompt + appended protocol, project/local settings, auto mode.
+    """Build SDK options: preset prompt + appended protocol, normal settings loading, auto mode.
 
-    `allow` holds the granted rules (P4.4). User agents go in `agents`, because the user setting source does not load (P5.2).
+    `allow` holds the granted rules (P4.4). User agents also go in `agents`, because a programmatic agent
+    overrides the file agent of the same name, and so their `model` and `permissionMode` are dropped (P5.2).
     """
     extra_args: dict[str, str | None] = {"replay-user-messages": None}
     if record.agent:
         extra_args["agent"] = record.agent
     return ClaudeAgentOptions(
         system_prompt={"type": "preset", "preset": "claude_code", "append": system_append},
-        setting_sources=["project", "local"],
+        setting_sources=["user", "project", "local"],
         permission_mode="auto",
         model=record.model,
         max_turns=record.max_turns,

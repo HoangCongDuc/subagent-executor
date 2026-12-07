@@ -27,13 +27,14 @@ def test_options(tmp_path: Path):
     rec = ExecRecord("claude", "haiku", 7, "/work", backend_session_id="sess-1")
     opts = runner.build_options(rec, tmp_path / "sc", "APPEND")
     assert opts.system_prompt == {"type": "preset", "preset": "claude_code", "append": "APPEND"}
-    assert opts.setting_sources == ["project", "local"]
+    assert opts.setting_sources == ["user", "project", "local"]
     assert (opts.permission_mode, opts.model, opts.max_turns, opts.cwd, opts.resume) == ("auto", "haiku", 7, "/work", "sess-1")
     assert opts.add_dirs == [tmp_path / "sc"]
     assert opts.env == {"TMPDIR": str(tmp_path / "sc")}
     assert opts.extra_args == {"replay-user-messages": None}
     assert (opts.allowed_tools, opts.can_use_tool, opts.agents) == ([], runner.deny_call, {})
     assert {"CronCreate", "SendMessage", "Workflow"} <= set(opts.disallowed_tools)
+    assert {"Bash(subex:*)", "Bash(subagent-executor:*)", "Bash(subagent-executor-claude-helper:*)"} <= set(opts.disallowed_tools)
 
 
 def test_options_agent_allow_and_marker(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):

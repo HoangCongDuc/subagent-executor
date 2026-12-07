@@ -28,10 +28,9 @@ The examples below use `subex`.
 - Core, backend-neutral:
   - a Python CLI, `subagent-executor` (shorthand `subex`);
   - the state folder, the question log, and the executor states;
-  - three prompt files:
+  - two prompt files:
     - `protocol.md`: the instructions for the orchestrator.
-    - `executor-protocol.md`: the core protocol rules for executors (when to ask, the QUESTION and REPORT format, the log path rule, the context line, the scratch rule). The tool ships it, and the user does not edit it.
-    - `executor.md`: the user's own instructions for executors. The tool ships a default copy, and `~/.config/subagent-executor/executor.md` replaces it when that file exists.
+    - `executor-protocol.md`: the fixed rules for executors (the executor role, when to ask, the QUESTION and REPORT format, the report rules, the log path rule, the context line, the scratch rule). The tool ships it, and the user does not edit it.
 - Backends, one module per backend, for example `subagent_executor/backends/claude/`. A backend holds everything that is specific to one executor harness:
   - the runner;
   - the permissions;
@@ -295,23 +294,33 @@ The base depends on `--agent`:
 - Without `--agent`, the base is the SDK's `claude_code` preset.
 - With `--agent`, the prompt of the agent replaces the preset. The runner still sends the preset plus the append; the CLI does the replacement, because the runner passes `--agent` as a raw CLI flag.
 
-In both cases, `subagent-executor` appends this text, in order:
+In both cases, `subagent-executor` appends `executor-protocol.md`. The file holds:
 
-1. `executor-protocol.md`: the protocol rules (P2.3, P2.4, P3), the path of the log, the context line (P3.4), and the scratch-folder instruction (P6.2);
-2. `executor.md`: the user's own instructions.
+- the executor role: the executor is a "subex executor", it never runs `subex`, and it may use native subagents when the user's CLAUDE.md allows them (P5.3);
+- the protocol rules (P2.3, P2.4, P3), the path of the log, and the context line (P3.4);
+- the report rules: under about 30 lines, evidence as file:line, the changed files one per line, what the executor did not check, and paths instead of pasted contents;
+- the scratch-folder instruction (P6.2).
 
 The runner fills in the log path and the scratch path in `executor-protocol.md` for each executor.
 
-Settings: `setting_sources = ["project", "local"]`.
+Settings and instructions: the executor loads them like a normal Claude Code session in its working folder.
+This covers CLAUDE.md files, settings, hooks, skills, and agents. The runner passes `setting_sources = ["user", "project", "local"]`.
 
-- Project and local CLAUDE.md files and settings load.
-- The `user` source does not load, so the global CLAUDE.md does not reach the executor.
+Why: the user keeps one set of rules for every agent, so the tool needs no second, tool-specific rules file.
 
-Why: the global CLAUDE.md holds orchestrator rules that confuse an executor. `executor.md` and `executor-protocol.md` hold the rules that executors need.
+`subagent-executor` sets these things on purpose, and they differ from a normal session:
+
+- The protocol text is appended to the system prompt (above).
+- The runner blocks some tools and the `subex` CLI rules (P5.3).
+- The permission mode is `auto`, and a `can_use_tool` callback denies the calls that no rule decided (P4.4).
+- `--model` is always passed, and it wins over any `model` setting (P4.5).
+- User agents are passed through the SDK, without `model` and `permissionMode` (P5.2).
+- `TMPDIR` points to the scratch folder (P6.2).
 
 ### P4.4 Permissions
 
 - The permission mode is always `auto`. `subagent-executor` has no flag to change it.
+- The user's own allow and deny rules apply as in a normal session. The CLI checks them before it calls the callback. So a call that an allow rule covers runs without a `subex allow` grant, and a deny rule blocks a call even after a grant.
 - A `can_use_tool` callback denies any call that the rules and the mode did not decide. Its message tells the executor to ask the orchestrator for the permission, and to name the tool and the exact rule it needs (for example `Bash(git push:*)`).
 - When a tool call is blocked, by the auto-mode classifier or by the `can_use_tool` callback, the executor asks the orchestrator in a QUESTION.
 - The orchestrator decides, or escalates to the user.
@@ -351,11 +360,11 @@ Running editing executors one at a time is the orchestrator's job.
 ### P5.2 Where agents come from
 
 - Built-in agents (for example Explore, general-purpose): Claude Code provides them.
-- Project agents: through the `project` setting source.
+- Project agents: Claude Code loads them from `.claude/agents/` in the working folder.
 - User agents in `~/.claude/agents/`: `subagent-executor` reads these files and passes them through the SDK option `ClaudeAgentOptions.agents`, a dict of `AgentDefinition`. The SDK sends the dict to the CLI in its initialize request, so `subagent-executor` uses no `--agents` flag.
   - Before `subagent-executor` passes the agents, it removes their `model` and `permissionMode` fields.
   - Why: `--model` is always required (P4.5), and the mode is always `auto` (P4.4).
-  - The `user` source does not load (P4.3), so `subagent-executor` must pass these agents itself.
+  - Claude Code also loads these files. A programmatic agent overrides a file agent of the same name (Agent SDK docs, "Subagents"), so the stripped copy wins.
 
 `subex agents` prints the name, the source (built-in, user, project), and the description of each agent.
 It lists the built-in agents from a list that the tool keeps, plus the agent files from the search folders.
@@ -370,10 +379,11 @@ It lists the built-in agents from a list that the tool keeps, plus the agent fil
 - `model`: `subagent-executor` removes it from user agents (P5.2), because `--model` is required.
 - `permissionMode`: `subagent-executor` removes it from user agents (P5.2), because the mode is always `auto`.
 
-The runner blocks harness tools that act outside the executor's task, with `disallowed_tools`: schedules (`CronCreate`, `CronDelete`, `CronList`, `ScheduleWakeup`, `RemoteTrigger`), other sessions (`SendMessage`, `ListAgents`, `Workflow`), notifications (`PushNotification`), publishing (`PublishPlugin`, `ShareOnboardingGuide`), and the tools that the orchestrator owns (`AskUserQuestion`, because the executor asks with a QUESTION result; `EnterPlanMode` and `ExitPlanMode`). In SDK sessions the subagent tool is named `Task`, and it stays. The list is `BLOCKED_TOOLS` in `runner.py`.
+The runner blocks harness tools that act outside the executor's task, with `disallowed_tools`: schedules (`CronCreate`, `CronDelete`, `CronList`, `ScheduleWakeup`, `RemoteTrigger`), other sessions (`SendMessage`, `ListAgents`, `Workflow`), notifications (`PushNotification`), publishing (`PublishPlugin`, `ShareOnboardingGuide`), and the tools that the orchestrator owns (`AskUserQuestion`, because the executor asks with a QUESTION result; `EnterPlanMode` and `ExitPlanMode`). It also blocks the Bash rules `Bash(subex:*)`, `Bash(subagent-executor:*)` and `Bash(subagent-executor-claude-helper:*)`, so an executor cannot start nested executors. `disallowed_tools` takes permission rules, not only tool names. The rules match the command name, so `uv run subex ...` does not match. That is fine for work on this repo. In SDK sessions the subagent tool is named `Task`, and it stays. The list is `BLOCKED_TOOLS` in `runner.py`.
 
 `subagent-executor` does not remove the `Agent` tool.
-An executor may spawn its own native subagents.
+An executor may spawn its own native subagents when the user's CLAUDE.md allows them.
+An executor never runs `subex`, so it never starts a nested subex executor. `executor-protocol.md` states both rules.
 
 - Such a subagent cannot ask the orchestrator anything. It runs from start to finish.
 - `subex log` shows only its final result. Its own transcript is a separate file, and it is rarely needed.
@@ -468,7 +478,7 @@ For long unattended runs, the user can create a long-lived token with `claude se
 - `procs.py`: liveness, heartbeat, kill.
 - `lock.py`: the per-executor lock.
 - `transcript.py`: the transcript file.
-- `prompts/`: `protocol.md`, `executor-protocol.md`, `executor.md`.
+- `prompts/`: `protocol.md`, `executor-protocol.md`.
 - `backends/registry.py`: the backend tables.
 - `backends/claude/runner.py`: the runner.
 - `backends/claude/profiles.py`: agents.

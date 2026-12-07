@@ -61,6 +61,7 @@ The orchestrator is not a new program that you run. It is the agent session that
 
 So keep talking with your session as usual, and ask it to delegate, for example: "Use subex executors for this task."
 To make delegation the default, say so in the orchestrator's instruction file (`CLAUDE.md`, `AGENTS.md`), for example: "Delegate tasks that need tool calls to subex executors."
+Executors read the same instruction files, so mark the rules that only the orchestrator should follow, for example under a heading "If you are the orchestrator". Each executor's prompt tells it that it is a subex executor.
 
 What happens then:
 

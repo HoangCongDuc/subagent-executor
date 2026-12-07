@@ -47,12 +47,11 @@ The root is `${XDG_STATE_HOME:-~/.local/state}/subagent-executor/`.
 
 ## Config folder
 
-The root is `${XDG_CONFIG_HOME:-~/.config}/subagent-executor/`. Both files are optional.
+The root is `${XDG_CONFIG_HOME:-~/.config}/subagent-executor/`. The file is optional.
 
-- **`executor.md`**: the user's rules for executors. It replaces the default `prompts/executor.md`.
 - **`oauth_token`**: a long-lived token from `claude setup-token`, with `chmod 600`. The runner passes it only to executor processes.
 
 ## Files outside subex
 
 - The SDK and Claude Code keep their own session files in `~/.claude/projects/`. subex does not read or write them; it only passes the session id to resume.
-- Project and local Claude Code settings in the executor's working folder load as usual (design P4.3).
+- The executor loads settings and CLAUDE.md files like a normal Claude Code session in its working folder, with a few exceptions that subex sets (design P4.3).

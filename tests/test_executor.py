@@ -417,16 +417,6 @@ def test_question_word_variants(capsys, fake):
     assert run(capsys, "spawn", f"{sid}.B", "--model", "m", "x")[0].endswith("reported turn 1")
 
 
-def test_user_executor_md_replaces_default(capsys, xdg, fake, tmp_path):
-    (tmp_path / "config" / "subagent-executor").mkdir(parents=True)
-    (tmp_path / "config" / "subagent-executor" / "executor.md").write_text("MY RULES\n")
-    sid = new_session(capsys)
-    fake.replies.append(done("REPORT"))
-    run(capsys, "spawn", f"{sid}.A", "--model", "m", "x")
-    append = fake.calls[0]["append"]
-    assert append.endswith("MY RULES\n") and "under about 30 lines" not in append
-
-
 def test_log(capsys, xdg, fake):
     sid = new_session(capsys)
     fake.replies.append(done("REPORT"))

@@ -79,7 +79,7 @@ Why: two separate processes need a simple and reliable channel, and a file works
 ## The life of one turn
 
 1. `subex spawn` creates the executor folder and writes `exec.json` with the state `running`, the runner pid, and the host name.
-2. The core builds the executor's extra system prompt from `prompts/executor-protocol.md` and `prompts/executor.md`. It fills in the paths of the log and the scratch folder.
+2. The core builds the executor's extra system prompt from `prompts/executor-protocol.md`. It fills in the paths of the log and the scratch folder.
 3. The core looks up the backend in `backends/registry.py` and calls its `run_turn` function.
 4. The runner builds the SDK options: model, permission mode `auto`, settings, the scratch folder, the grants from `allow.json`, the user agents, and the session id to resume.
 5. The runner opens the SDK client and sends the message. It writes every message that comes back into `transcript.jsonl`.
