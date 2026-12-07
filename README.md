@@ -53,40 +53,27 @@ Optional: to give executors their own login, run `claude setup-token`, save the 
   claude plugin marketplace add HoangCongDuc/subagent-executor
   claude plugin install subagent-executor@subagent-executor
   ```
-- **Any other agent**: tell it "Run `subex protocol` and follow it". The command prints the full instructions for the orchestrator.
+- **Any other agent**: add this line to the agent's instruction file (for example `AGENTS.md`): "When you delegate work, run `subex protocol` and follow it." The command prints the full instructions for the orchestrator.
 
 ## Use
 
-The orchestrator usually runs these commands, but you can run them yourself too.
+The orchestrator is not a new program that you run. It is the agent session that you already work with, for example Claude Code. subex lets that session start executors and talk with them, and "orchestrator" is only the name of its role.
 
-```sh
-subex init                                   # create a session; prints its id, e.g. s3f2
-subex spawn s3f2.A --model sonnet "Find why test_parse fails and fix it"
-subex send s3f2.A "1. Yes, keep the old API. 2. Use your default."
-```
+So keep talking with your session as usual, and ask it to delegate, for example: "Use subex executors for this task."
+To make delegation the default, say so in the orchestrator's instruction file (`CLAUDE.md`, `AGENTS.md`), for example: "Delegate tasks that need tool calls to subex executors."
 
-`spawn` and `send` each run one turn of the executor and print its result.
-The result is one of four kinds:
+What happens then:
 
-| Result | Meaning | What to do next |
-|---|---|---|
-| REPORT | The executor finished. | Read the report. |
-| QUESTION | The executor needs answers; each question starts with `Q:`. | Answer with `send`. |
-| ERROR | The turn failed, for example on a crash. | Fix the cause, or `send` to continue. |
-| STOPPED | You stopped the turn. | `send` to continue. |
+1. The orchestrator starts executors, and gives each one a short brief and a model.
+2. An executor may come back with questions. The orchestrator answers them, and it asks you when a decision is yours.
+3. The orchestrator can steer or stop an executor while it works.
+4. Each executor ends with a short report. The orchestrator reads it and tells you the outcome.
 
-Other commands:
+To watch the executors yourself:
 
-| Command | What it does |
-|---|---|
-| `subex send <id> "msg"` | While a turn runs, the executor reads the message after its current step. Add `--now` to interrupt it first. |
-| `subex stop <id>` | Stop the running turn. The executor can continue later. |
-| `subex note <session> "fact"` | Add a fact to the shared log that every executor reads. |
-| `subex allow <id> "<rule>"` | Grant a permission that the executor asked for, from its next turn. |
-| `subex status <session>` | Show one line per executor. |
-| `subex log <id>` | Show the executor's full transcript (`-f` to follow it). |
-| `subex agents` | List the agent profiles that `spawn --agent` accepts. |
-| `subex sessions` | List the sessions, newest first. |
+- `subex sessions` lists the sessions, newest first.
+- `subex status <session>` shows one line per executor.
+- `subex log <executor-id> -f` follows an executor's transcript.
 
 State lives in `~/.local/state/subagent-executor/`, outside your repo.
 
