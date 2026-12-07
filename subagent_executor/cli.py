@@ -1,6 +1,7 @@
 """Command line entry point for `subagent-executor` / `subex`."""
 
 import argparse
+import re
 import sys
 from collections.abc import Sequence
 from importlib.resources import files
@@ -9,6 +10,22 @@ from pathlib import Path
 from subagent_executor import executor, state
 from subagent_executor.backends.registry import AGENT_LISTS, BACKENDS
 from subagent_executor.transcript import read_lines
+
+
+BASH_MAX_LIMIT_MS = 999_999_999  # the CLI accepts 1-9 digits of milliseconds
+DURATION = re.compile(r"(\d+)([smhd])")
+UNIT_MS = {"s": 1000, "m": 60_000, "h": 3_600_000, "d": 86_400_000}
+
+
+def parse_duration(text: str) -> int:
+    """Convert `<positive int><s|m|h|d>`, e.g. `90m`, to milliseconds."""
+    match = DURATION.fullmatch(text)
+    if not match or int(match[1]) == 0:
+        raise argparse.ArgumentTypeError(f"bad duration {text!r}; use <positive int><s|m|h|d>, e.g. 90m")
+    ms = int(match[1]) * UNIT_MS[match[2]]
+    if ms > BASH_MAX_LIMIT_MS:
+        raise argparse.ArgumentTypeError(f"duration {text!r} is over the limit of {BASH_MAX_LIMIT_MS} ms (about 11 days)")
+    return ms
 
 
 def cmd_init(args: argparse.Namespace) -> None:
@@ -29,7 +46,7 @@ def cmd_note(args: argparse.Namespace) -> None:
 
 def cmd_spawn(args: argparse.Namespace) -> None:
     """Create an executor and run its first turn."""
-    executor.spawn(args.exec_id, args.backend, args.model, args.max_turns, args.brief, args.agent)
+    executor.spawn(args.exec_id, args.backend, args.model, args.max_turns, args.brief, args.agent, args.bash_max)
 
 
 def cmd_send(args: argparse.Namespace) -> None:
@@ -97,6 +114,7 @@ def build_parser() -> argparse.ArgumentParser:
     spawn.add_argument("--model", required=True)
     spawn.add_argument("--max-turns", type=int, default=200)
     spawn.add_argument("--agent", help="agent name; see `subex agents`")
+    spawn.add_argument("--bash-max", type=parse_duration, help="longest foreground Bash call, e.g. 90m, 13h, 2d (claude backend)")
     spawn.add_argument("brief")
     spawn.set_defaults(func=cmd_spawn)
 

@@ -23,7 +23,9 @@ CRASHED = "the runner had crashed; the turn ended without a result"
 Runner = tuple[int | None, str | None]  # (pid, host) of a runner, as exec.json stores them
 
 
-def spawn(exec_id: str, backend: str, model: str, max_turns: int, brief: str, agent: str | None = None) -> None:
+def spawn(
+    exec_id: str, backend: str, model: str, max_turns: int, brief: str, agent: str | None = None, bash_max_ms: int | None = None
+) -> None:
     """Create an executor, run its first turn, and print the result."""
     if agent and agent not in {a.name for a in AGENT_LISTS[backend](Path.cwd())}:
         raise state.SubexError(f"unknown agent: {agent}")
@@ -34,7 +36,8 @@ def spawn(exec_id: str, backend: str, model: str, max_turns: int, brief: str, ag
         raise state.ExecutorExists(f"executor exists: {exec_id}") from None
     (folder / "transcript.jsonl").touch()
     record = ExecRecord(
-        backend, model, max_turns, str(Path.cwd()), pid=os.getpid(), host=procs.hostname(), agent=agent
+        backend, model, max_turns, str(Path.cwd()), pid=os.getpid(), host=procs.hostname(), agent=agent,
+        bash_max_ms=bash_max_ms,
     )
     procs.write_heartbeat(folder)  # before exec.json exists, so no reader sees `running` without a heartbeat
     state.write_exec(folder, record)

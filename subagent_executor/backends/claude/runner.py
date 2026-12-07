@@ -267,7 +267,7 @@ def build_options(
         cwd=record.cwd,
         resume=record.backend_session_id,
         add_dirs=[scratch],
-        env=build_env(scratch, exec_id),
+        env=build_env(scratch, exec_id, record.bash_max_ms),
         extra_args=extra_args,
         allowed_tools=allow or [],
         disallowed_tools=BLOCKED_TOOLS,
@@ -276,11 +276,16 @@ def build_options(
     )
 
 
-def build_env(scratch: Path, exec_id: str | None = None) -> dict[str, str]:
-    """Set TMPDIR to the scratch folder, mark the CLI with the executor id, and pass the stored OAuth token if any."""
+def build_env(scratch: Path, exec_id: str | None = None, bash_max_ms: int | None = None) -> dict[str, str]:
+    """Set TMPDIR to the scratch folder, mark the CLI with the executor id, and pass the stored OAuth token if any.
+
+    `bash_max_ms` raises the ceiling of a foreground Bash call; None leaves the parent env or CLI default.
+    """
     env = {"TMPDIR": str(scratch)}
     if exec_id:
         env[procs.EXEC_ENV] = exec_id
+    if bash_max_ms:
+        env["BASH_MAX_TIMEOUT_MS"] = str(bash_max_ms)
     token = config_dir() / "oauth_token"
     if token.is_file():
         env["CLAUDE_CODE_OAUTH_TOKEN"] = token.read_text().strip()

@@ -19,6 +19,14 @@ If it cannot, run them in the foreground and wait.
 4. `--model` is required. Choose the cheapest model that can do the task.
 5. The brief can be short. The executor asks you when it needs more.
 6. Add `--agent <name>` to use an agent profile. `subex agents` lists the names, their source, and their descriptions.
+7. For an executor that must watch a long job, such as an experiment, add `--bash-max <duration>`, for example `--bash-max 13h`.
+   The format is `<positive int><s|m|h|d>`. The limit is about 11.5 days.
+   Brief the executor to run its monitor script in the foreground, as a blocking Bash call, in a loop.
+   You then sleep until the executor ends its turn with a REPORT or QUESTION.
+   - The monitor script must exit by itself before the `--bash-max` limit.
+     Brief the executor to set the Bash call's timeout above the script's longest wait.
+     At the limit, the CLI moves the command to the background and the executor's turn ends, which wakes you.
+   - Do not let the executor run the monitor in the background. Waiting for a background command ends its turn and wakes you.
 
 ## Read the result
 

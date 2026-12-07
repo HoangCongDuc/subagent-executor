@@ -23,6 +23,7 @@ class ExecRecord:
     host: str | None = None
     pending_questions: list[str] = field(default_factory=list)
     agent: str | None = None
+    bash_max_ms: int | None = None
     updated: str = ""
 
 

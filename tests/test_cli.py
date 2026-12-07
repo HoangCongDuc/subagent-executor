@@ -1,10 +1,11 @@
+import argparse
 import json
 import re
 from pathlib import Path
 
 import pytest
 
-from subagent_executor.cli import main
+from subagent_executor.cli import main, parse_duration
 
 
 def init(capsys, *args: str) -> str:
@@ -57,3 +58,14 @@ def test_unknown_session(capsys):
         main(["note", "sffff", "x"])
     assert e.value.code == 1
     assert "unknown session" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("text, ms", [("45s", 45_000), ("90m", 5_400_000), ("13h", 46_800_000), ("2d", 172_800_000)])
+def test_parse_duration(text, ms):
+    assert parse_duration(text) == ms
+
+
+@pytest.mark.parametrize("text", ["", "90", "0m", "-1h", "1.5h", "2w", "h", "12d"])
+def test_parse_duration_rejects(text):
+    with pytest.raises(argparse.ArgumentTypeError):
+        parse_duration(text)

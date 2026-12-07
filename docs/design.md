@@ -206,7 +206,7 @@ Why: this copies how a Claude Code subagent that the orchestrator stopped with T
 ```
 subex init [--scratch <path>]                         # create a session, print its id, e.g. s3f2
 subex sessions                                        # list recent sessions
-subex spawn s3f2.A [--backend <name>] [--agent <name>] --model <m> "brief"
+subex spawn s3f2.A [--backend <name>] [--agent <name>] [--bash-max <duration>] --model <m> "brief"
 subex send s3f2.A [--now] "msg"                       # steer if running, else start a new turn (P2.7)
 subex allow s3f2.A "<permission rule>"                # grant a permission to one executor
 subex note s3f2 "fact"                                # add a fact to the shared log
@@ -222,6 +222,10 @@ subex protocol                                        # print protocol.md (the C
 - `--backend` is optional. The default is `claude`, the only backend in v1.
 - `--agent` is optional.
 - `--max-turns` is optional on `spawn` (P4.5).
+- `--bash-max <duration>` is optional on `spawn`, for the `claude` backend. The duration is `<positive int><s|m|h|d>`, e.g. `90m`, `13h`, `2d`, at most 999999999 ms.
+  - It sets `BASH_MAX_TIMEOUT_MS` for the CLI of the executor, so a foreground Bash call (e.g. a monitor script) can block for hours.
+  - `exec.json` stores it as `bash_max_ms`, so every later turn uses the same value. Without it, the runner sets nothing.
+  - The monitor script must exit by itself before this limit; at the limit the CLI moves the command to the background and the executor's turn ends.
 
 ## P3. Repeated questions
 

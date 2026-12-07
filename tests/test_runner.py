@@ -74,6 +74,17 @@ def test_env_with_token(tmp_path: Path):
     assert runner.build_env(tmp_path)["CLAUDE_CODE_OAUTH_TOKEN"] == "tok-123"
 
 
+def test_env_bash_max(tmp_path: Path):
+    assert runner.build_env(tmp_path, bash_max_ms=7_200_000)["BASH_MAX_TIMEOUT_MS"] == "7200000"
+    assert "BASH_MAX_TIMEOUT_MS" not in runner.build_env(tmp_path)
+
+
+def test_options_pass_bash_max(tmp_path: Path):
+    rec = ExecRecord("claude", "haiku", 7, "/work", bash_max_ms=60_000)
+    opts = runner.build_options(rec, tmp_path, "sys", None, "s1.A")
+    assert opts.env["BASH_MAX_TIMEOUT_MS"] == "60000"
+
+
 class Hooks:
     """Fake core hooks: record session ids and calls, hand out queued steers at finish unless forced."""
 
