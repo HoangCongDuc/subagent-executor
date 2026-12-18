@@ -36,7 +36,7 @@ The examples below use `subex`.
   - the permissions;
   - the agent import;
   - the helper command `subagent-executor-<backend>-helper` and its agent file (P6.3). For the `claude` backend, these are `subagent-executor-claude-helper` and `backends/claude/agents/helper.md`, in Claude Code agent format.
-- Adapters, thin and optional, one per orchestrator harness. The Claude Code adapter is a plugin that holds only a skill. The skill points to `protocol.md`.
+- Adapters, thin and optional, one per orchestrator harness. The Claude Code adapter and the Antigravity adapter are each a plugin that holds only a skill. The skill points to `protocol.md`.
 
 `subex spawn` takes `--backend <name>`.
 In v1 the only backend is `claude`, and it is the default.
@@ -472,7 +472,8 @@ Why: the helper must work when `subagent-executor` or the SDK is broken.
 - The CLI is installed with `uv tool install -e .`, so the `subagent-executor` and `subex` commands exist in every shell, together with the helper command `subagent-executor-claude-helper`.
 - The core and the backends ship in one Python package. The `claude` backend lives in `subagent_executor/backends/claude/` and holds its own helper agent file (P1, P6.3).
 - `subagent_executor/backends/__init__.py` holds no code, and the backend tables live in `backends/registry.py`. So importing the helper loads neither the runner nor the SDK.
-- The Claude Code adapter is a plugin that holds only the skill (P1). It lives in `adapters/claude-code/`: `plugin.json` and `skills/subagent-executor/SKILL.md`.
+- The Claude Code adapter is a plugin that holds only the skill (P1). It lives in `adapters/claude-code/`: `.claude-plugin/plugin.json` and `skills/subagent-executor/SKILL.md`.
+- The Antigravity adapter has the same shape. It lives in `adapters/antigravity/`: `plugin.json` and `skills/subagent-executor/SKILL.md`. It is installed with `agy plugin install adapters/antigravity`.
 - Other harnesses load `protocol.md` as plain instructions.
 
 ## Credentials

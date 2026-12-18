@@ -53,6 +53,11 @@ Optional: to give executors their own login, run `claude setup-token`, save the 
   claude plugin marketplace add HoangCongDuc/subagent-executor
   claude plugin install subagent-executor@subagent-executor
   ```
+- **Antigravity**: install the plugin from a local copy of this repository. Its skill tells Antigravity how to use subex. From a shell, in the repository folder, run:
+  ```sh
+  agy plugin install adapters/antigravity
+  ```
+  `agy plugin install` takes a local directory, so clone this repository first if you do not have it.
 - **Any other agent**: add this line to the agent's instruction file (for example `AGENTS.md`): "When you delegate work, run `subex protocol` and follow it." The command prints the full instructions for the orchestrator.
 
 ## Use

@@ -118,7 +118,7 @@ After any end state, `subex send` starts the next turn and resumes the same SDK 
 |---|---|---|
 | Core | `subagent_executor/*.py`, `prompts/` | sessions, states, files, the lock, printed output |
 | Backend | `subagent_executor/backends/claude/` | the Agent SDK, Claude Code options, agents, the helper |
-| Adapter | `adapters/claude-code/` | one orchestrator harness; today only a skill that runs `subex protocol` |
+| Adapter | `adapters/claude-code/`, `adapters/antigravity/` | one orchestrator harness each; today only a skill that runs `subex protocol` |
 
 - The core calls a backend only through the tables in `backends/registry.py`.
 - A new backend, for example Codex, would add `backends/codex/` and one entry in each table.

@@ -50,6 +50,7 @@ A core module imports only modules in the rows below it. The arrows and the note
 - **`profiles.py`**: the agents. It knows the built-in agent names, reads the user's agent files, and lists the agents for `subex agents`.
 - **`helper.py`** and **`agents/helper.md`**: the helper command `subagent-executor-claude-helper` and its agent prompt.
 
-## Adapter (`adapters/claude-code/`)
+## Adapters (`adapters/claude-code/`, `adapters/antigravity/`)
 
-- A Claude Code plugin with one skill. The skill tells the orchestrator to run `subex protocol` and follow it.
+- `adapters/claude-code/` is a Claude Code plugin with one skill. The skill tells the orchestrator to run `subex protocol` and follow it.
+- `adapters/antigravity/` is an Antigravity plugin with the same one skill.
