@@ -54,6 +54,11 @@ def cmd_send(args: argparse.Namespace) -> None:
     executor.send(args.exec_id, args.message, args.now)
 
 
+def cmd_wait(args: argparse.Namespace) -> None:
+    """Wait for the running turn of an executor and print its result."""
+    executor.wait(args.exec_id)
+
+
 def cmd_stop(args: argparse.Namespace) -> None:
     """Stop the running turn of an executor."""
     executor.stop(args.exec_id)
@@ -123,6 +128,10 @@ def build_parser() -> argparse.ArgumentParser:
     send.add_argument("--now", action="store_true", help="interrupt the running turn first")
     send.add_argument("message")
     send.set_defaults(func=cmd_send)
+
+    wait = sub.add_parser("wait", help="wait for the running turn and print its result")
+    wait.add_argument("exec_id")
+    wait.set_defaults(func=cmd_wait)
 
     stop = sub.add_parser("stop", help="stop the running turn")
     stop.add_argument("exec_id")

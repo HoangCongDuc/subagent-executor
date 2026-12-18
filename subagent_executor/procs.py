@@ -4,7 +4,10 @@ import os
 import signal
 import socket
 import time
+from collections.abc import Mapping
+from contextlib import suppress
 from pathlib import Path
+from typing import NoReturn
 
 HEARTBEAT_EVERY = 2.0  # seconds between two heartbeats of a runner
 HEARTBEAT_MAX_AGE = 15.0  # a runner on another host is dead when its heartbeat is older
@@ -100,3 +103,43 @@ def kill_marked(exec_id: str) -> None:
                 os.kill(pid, signal.SIGKILL)
             except ProcessLookupError:
                 pass
+
+
+def detach(argv: list[str], cwd: Path, log: Path, env: Mapping[str, str] = os.environ) -> int:
+    """Start `argv` outside the caller's session and process tree; return its pid.
+
+    A double fork: the middle child calls setsid, forks the process that execs `argv`,
+    and exits at once. So the started process has no parent in the caller's tree, and a
+    kill of the caller's process group or tree misses it. stdin is /dev/null; stdout and
+    stderr append to `log`; every other fd is closed. Assumption: the caller has one thread (fork in a threaded
+    process may deadlock).
+    """
+    read, write = os.pipe()  # both ends are close-on-exec, so the exec closes the write end
+    middle = os.fork()
+    if middle == 0:
+        _fork_and_exec(argv, cwd, log, write, env)
+    os.close(write)
+    with os.fdopen(read) as f:
+        pid = f.read()
+    with suppress(ChildProcessError):  # SIGCHLD is ignored: the middle child is reaped already
+        os.waitpid(middle, 0)
+    return int(pid)  # empty when a fork failed: ValueError
+
+
+def _fork_and_exec(argv: list[str], cwd: Path, log: Path, write: int, env: Mapping[str, str]) -> NoReturn:
+    """In the middle child: start a new session, fork, report the grandchild pid through `write`, and exit."""
+    try:
+        os.setsid()
+        pid = os.fork()
+        if pid:
+            os.write(write, str(pid).encode())
+            os._exit(0)
+        os.chdir(cwd)
+        os.dup2(os.open(os.devnull, os.O_RDONLY), 0)
+        out = os.open(log, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o644)
+        os.dup2(out, 1)
+        os.dup2(out, 2)
+        os.closerange(3, os.sysconf("SC_OPEN_MAX"))
+        os.execve(argv[0], argv, env)
+    finally:
+        os._exit(127)  # reached only when a step above failed

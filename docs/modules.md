@@ -9,8 +9,10 @@ For the details, read the code.
 A core module imports only modules in the rows below it. The arrows and the notes below show the imports that cross over to the backend.
 
 ```
- entry point         cli.py
-                       |
+ entry points        cli.py   worker.py
+                       |         |
+                       +----+----+
+                            |
  executor lifecycle  executor.py ---------------------> backends/registry.py
                        |                                  |  (the only door from
                        |                                  |   the core to a backend)
@@ -29,9 +31,10 @@ A core module imports only modules in the rows below it. The arrows and the note
 ## Core
 
 - **`cli.py`**: the entry point of `subex` and `subagent-executor`. It parses the command line, calls the core, and prints. A known error becomes one line on stderr.
-- **`executor.py`**: the life of an executor: `spawn`, `send` (steer or new turn), `stop`, `allow`, and `status`. It runs a turn through the backend and stores the result. It owns every state change, under the per-executor lock.
+- **`executor.py`**: the life of an executor: `spawn`, `send` (steer or new turn), `wait`, `stop`, `allow`, and `status`. `spawn` and `send` hand a turn to a detached worker and wait on disk for its result. The worker side (`run_worker`) runs the turn through the backend and stores the result. The module owns every state change, under the per-executor lock.
 - **`state.py`**: the state folder. It owns the paths, the session and executor records, the shared log, the mailbox, and the grants.
-- **`procs.py`**: processes. It decides whether a runner is alive (pid and host, or heartbeat), and it kills a runner and its leftover processes.
+- **`procs.py`**: processes. It decides whether a worker is alive (pid and host, or heartbeat), it kills a worker and its leftover processes, and `detach` starts a process outside the caller's session and process tree (double fork and `setsid`).
+- **`worker.py`**: the entry point of the detached worker, `python -m subagent_executor.worker <exec-id>`. It calls `executor.run_worker`.
 - **`transcript.py`**: turns the raw transcript into readable lines for `subex log`.
 - **`lock.py`**: the file lock that the core uses for the log and for each executor.
 - **`records.py`**: the types that the core and the backends share: the executor record, the turn result, the mailbox entry, and the hooks that a backend calls during a turn.

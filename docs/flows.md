@@ -1,12 +1,12 @@
 # How subex works: flows
 
 This file walks through the code for each main flow.
-`overview.md` explains the parts and the terms (runner, core, backend, state folder, mailbox, lock, turn). `design.md` gives the reasons.
+`overview.md` explains the parts and the terms (call, worker, core, backend, state folder, mailbox, lock, turn). `design.md` gives the reasons.
 
 ## How to read this file
 
 - Each step names the function that does it as `file.py:function_name`.
-- `executor.py`, `state.py`, `procs.py`, `records.py`, and `cli.py` are in `subagent_executor/`. `runner.py` is in `subagent_executor/backends/claude/`.
+- `executor.py`, `state.py`, `procs.py`, `records.py`, `worker.py`, and `cli.py` are in `subagent_executor/`. `runner.py` is in `subagent_executor/backends/claude/`.
 - "The lock" means the per-executor file `<exec>/lock`, taken by `lock.py:file_lock`.
 - Every command can fail with a `SubexError`. `cli.py:main` then prints `subex: <message>` to stderr and exits 1.
 - Paths such as `exec.json` are in `<state folder>/<session>/<exec>/`.
@@ -15,7 +15,7 @@ This file walks through the code for each main flow.
 
 `exec.json` stores one of `running`, `asking`, `reported`, `stopped`, `error` (`records.py:State`).
 
-Most flows below end in a store step. It is always `executor.py:_store`, and it does five things:
+Most flows below end in a store step. It is always `executor.py:_conclude`. It calls `executor.py:_store`, which changes the record in five ways:
 
 - it sets `state` (`executor.py:turn_state`);
 - it adds 1 to `turns`;
@@ -23,25 +23,30 @@ Most flows below end in a store step. It is always `executor.py:_store`, and it 
 - it sets `pending_questions` (a list when the state is `asking`, else empty);
 - it saves `backend_session_id` from the turn result, when the result has one.
 
+Then `_conclude` writes `results/<n>.txt` (the header line and the text that `spawn` and `send` print), and after it `exec.json`.
+The order matters: a crash between the two writes loses no result.
+
 ---
 
 ## 1. Spawn: the first turn of a new executor
 
 ```
-orchestrator      subex spawn            runner (same process)     SDK / CLI        files
-    |  spawn s1.A     |                          |                      |               |
-    |---------------->| mkdir, exec.json running |                      |               |
-    |                 |------------------------->| open client, query   |               |
-    |                 |                          |--------------------->| init msg      |
-    |                 |                          |<---------------------| session_id    |
-    |                 |                          | on_session: save id  |               |
-    |                 |                          |<---------------------| result        |
-    |                 |<-- TurnResult -----------|                      |               |
-    |                 | store, print             |                      |               |
-    |<----------------| header + text            |                      |               |
+orchestrator   subex spawn (the call)        worker (detached)       SDK / CLI     files
+    |  spawn s1.A     |                            |                      |            |
+    |---------------->| mkdir; take the lock       |                      |            |
+    |                 | message.txt, heartbeat --------------------------------------->|
+    |                 | detach ------------------->| wait for the lock    |            |
+    |                 | exec.json running (worker pid, host) ------------------------->|
+    |                 | release the lock           | check exec.json      |            |
+    |                 |                            | open client, query ->| init msg   |
+    |                 | poll exec.json (0.3 s)     | on_session: save id  |            |
+    |                 |                            |<---------------------| result     |
+    |                 |                            | results/1.txt, exec.json --------->|
+    |                 | read results/1.txt         |                      |            |
+    |<----------------| header + text              |                      |            |
 ```
 
-Steps:
+Steps of the call:
 
 1. `cli.py:cmd_spawn` calls `executor.py:spawn`.
 2. `spawn` checks the agent name, if `--agent` is set.
@@ -50,38 +55,62 @@ Steps:
 3. `spawn` creates the executor folder with `mkdir`.
    - The mkdir is the atomic check. If the folder exists, it raises `executor exists: <exec-id>`.
 4. `spawn` creates an empty `transcript.jsonl`.
-5. `spawn` builds an `ExecRecord`: state `running`, `turns` 0, the pid of this process, the host name, and `cwd`.
-6. `spawn` writes the heartbeat first (`procs.py:write_heartbeat`), then writes `exec.json` (`state.py:write_exec`).
-   - The order matters: no reader can see `running` without a heartbeat.
-7. `spawn` calls `executor.py:_run_and_print` with the brief.
-8. `_run_and_print` creates the scratch folder (`state.py:scratch_dir`) and builds the system prompt text (`executor.py:system_append`).
-9. `_run_and_print` calls the backend function `run_turn` from `BACKENDS`, with a `_Turn` object as the hooks.
-10. `runner.py:run_turn` calls `asyncio.run(_run(...))`. Any exception becomes a `TurnResult("error", "runner error: ...")`.
-11. `runner.py:_run` does the setup:
+5. `spawn` builds an `ExecRecord`: state `running`, `turns` 0, `cwd`, and no pid or host yet.
+6. `spawn` takes the lock and calls `executor.py:_start_turn` with the brief.
+7. `_start_turn` writes `message.txt` and the heartbeat (`procs.py:write_heartbeat`).
+8. `_start_turn` calls `executor.py:_launch`, which calls `procs.py:detach`:
+   - The command is `python -m subagent_executor.worker <exec-id>`. Its working folder is the executor folder, so no project file is on `sys.path`.
+   - `PYTHONPATH` gets the parent folder of the package, so the worker can import it.
+   - `detach` forks. The middle child calls `setsid`, forks again, reports the pid of the grandchild through a pipe, and exits. The grandchild sets stdin to `/dev/null`, appends stdout and stderr to `worker.log`, closes every other fd, and runs the command.
+   - The worker has the parent pid 1 and its own session. A kill of the call's process group or tree does not reach it.
+9. `_start_turn` writes `exec.json` (`state.py:write_exec`) with the worker's pid and the host name.
+   - The order matters: the heartbeat and the worker pid exist before `exec.json` says `running`, so no reader sees a running record with a dead worker.
+10. `spawn` releases the lock and calls `executor.py:_await_turn` with the worker, and with `turns` as it was at the start (0). See steps 22 to 24.
+
+Steps of the worker:
+
+11. `worker.py` calls `executor.py:run_worker`. It takes the lock, so it waits until the call releases it.
+12. `run_worker` returns without a turn unless `exec.json` exists, says `running`, and names this process (pid and host).
+    - Why: the call may have died before step 9. Then no record names the worker, and it must not run.
+13. `run_worker` reads `message.txt`, releases the lock, and calls `executor.py:_run_and_store`.
+14. `_run_and_store` creates the scratch folder (`state.py:scratch_dir`) and builds the system prompt text (`executor.py:system_append`).
+15. `_run_and_store` calls the backend function `run_turn` from `BACKENDS`, with a `_Turn` object as the hooks.
+16. `runner.py:run_turn` calls `asyncio.run(_run(...))`. Any exception becomes a `TurnResult("error", "runner error: ...")`.
+17. `runner.py:_run` does the setup:
     - it writes a `Prompt` line into `transcript.jsonl`;
     - it writes the heartbeat again;
     - it builds the SDK options (`runner.py:build_options`). `resume` is null, because there is no session yet;
     - it opens `ClaudeSDKClient` and sends the brief (`runner.py:_send`).
-12. `runner.py:_race` runs two tasks at once: the reader `_read` and the poller `_poll`. See flow 3 for the poller.
-13. `_read` writes each SDK message into `transcript.jsonl`.
-14. On the init message, `runner.py:_track` calls the hook `executor.py:_Turn.on_session`. The hook stores `backend_session_id` in `exec.json` at once, under the lock.
+18. `runner.py:_race` runs two tasks at once: the reader `_read` and the poller `_poll`. See flow 3 for the poller.
+19. `_read` writes each SDK message into `transcript.jsonl`.
+20. On the init message, `runner.py:_track` calls the hook `executor.py:_Turn.on_session`. The hook stores `backend_session_id` in `exec.json` at once, under the lock.
     - Why at once: a killed turn stays resumable.
-15. When `runner.py:_Tracker.done` is true, `_read` calls `runner.py:_turn_result`, then the hook `executor.py:_Turn.finish`.
+21. When `runner.py:_Tracker.done` is true, `_read` calls `runner.py:_turn_result`, then the hook `executor.py:_Turn.finish`.
     - With no waiting steer, `finish` keeps the lock and returns an empty list.
     - `_read` returns the result, and `_race` cancels both tasks.
-16. The `async with` block closes the client. The lock is still held.
-17. `executor.py:_Turn.store` calls `_store` and releases the lock.
-18. `_run_and_print` prints the output.
+    - The `async with` block closes the client. The lock is still held.
+    - `executor.py:_Turn.store` calls `_conclude` and releases the lock. The worker exits.
+
+Steps of the call, while the worker runs:
+
+22. `_await_turn` loops while `_runs_turn` is true: `exec.json` says `running`, with the same pid and host as the worker and the same `turns` as at the start, and the worker is alive (`procs.py:runner_alive`). It sleeps `WAIT_POLL` (0.3 s) between two reads.
+23. After the loop, `_await_turn` takes the lock and reads `exec.json` again.
+    - If the record still shows this turn as running, the worker is dead. The call ends the turn as a crash (flow 6).
+24. `_await_turn` returns the content of `results/<turns + 1>.txt`, and `spawn` prints it.
+    - If that file does not exist, a `send` found the dead worker first and started a new turn. The call then returns the header of the current record and the crash text.
 
 Files that change:
 
 | File | Change |
 |---|---|
-| `exec.json` | created with `state: running`, `pid`, `host`; then `backend_session_id` (step 14); at the end `state`, `turns: 1`, `pid: null`, `host: null`, `pending_questions` |
+| `message.txt` | the brief |
+| `worker.log` | created by `detach`; it stays empty unless the worker itself fails |
+| `exec.json` | created with `state: running`, the worker's `pid` and `host`; then `backend_session_id` (step 20); at the end `state`, `turns: 1`, `pid: null`, `host: null`, `pending_questions` |
 | `transcript.jsonl` | the prompt, then every SDK message |
 | `heartbeat` | written at the start, then about every 2 s while the poller runs |
+| `results/1.txt` | the header line and the text, written before the final `exec.json` |
 
-Printed output (`executor.py:_header` and `_run_and_print`):
+Printed output (`executor.py:_header` and `_conclude` write the file, `_await_turn` returns it):
 
 ```
 s1.A reported turn 1
@@ -91,6 +120,7 @@ s1.A reported turn 1
 - The header line is `<exec-id> <state> turn <n>`.
 - `spawn` prints nothing before the turn ends.
 - If the result had dropped steers, the text ends with a `Dropped messages:` list (see flow 5).
+- Killing `spawn` does not stop the turn. `subex wait s1.A` prints the same text later (flow 8).
 
 ---
 
@@ -99,7 +129,7 @@ s1.A reported turn 1
 A turn that ends in `asking`, then `send` with the answer.
 
 ```
-orchestrator     subex (spawn/send)         runner            files
+orchestrator     subex (spawn/send)         worker            files
     |                   |                      |                 |
     |  [turn 1 ends]    |  turn_state: text starts with QUESTION |
     |                   |  _store: asking, pending_questions --->| exec.json
@@ -110,19 +140,19 @@ orchestrator     subex (spawn/send)         runner            files
     |                   | log_answers ---------------------------> log.md  (Q1, Q2)
     |                   | clear pending, state running --------->| exec.json
     |<-- "started a new turn; logged Q1, Q2"                     |
-    |                   | _run_and_print(message=answer) ------->| (new turn, resume)
+    |                   | _start_turn(message=answer) --------->| (new turn, resume)
     |<-- header + text of turn 2                                 |
 ```
 
 Steps, first turn (the question):
 
-1. The turn runs as in flow 1, up to step 15.
+1. The turn runs as in flow 1, up to step 21.
 2. `executor.py:_store` calls `turn_state`. The state is `asking` when the text matches `\W*QUESTION\b`, which means that the first word is `QUESTION`. Otherwise it is `reported`.
 3. For `asking`, `_store` calls `executor.py:split_questions` and saves the list in `pending_questions`.
    - The text splits on each line that starts with `Q:`. Every piece starts with its `Q:` marker.
    - Text before the first marker is dropped.
    - With no marker, the whole text is one question.
-4. The command prints `<exec-id> asking turn <n>`, then the full text of the executor's message.
+4. The call prints `<exec-id> asking turn <n>`, then the full text of the executor's message. It reads them from `results/<n>.txt`.
 
 Steps, the answer (`send`):
 
@@ -134,11 +164,11 @@ Steps, the answer (`send`):
    - `state.py:append_log_entries` takes `log.lock` and counts the existing headings with the prefix `Q`. The new ids continue that count (`Q1`, `Q2`, ...).
    - Each entry is `## <id> (<exec-id>)`, a blank line, the body, and a blank line.
 9. `send` empties the mailbox (`state.py:take_mail`).
-10. `send` writes `state: running`, its own pid and host, and `pending_questions: []`. It writes the heartbeat too.
+10. `send` sets `state: running` and `pending_questions: []`, and calls `_start_turn` with the answer. `_start_turn` writes `message.txt` and the heartbeat, starts a worker, and writes `exec.json` with the worker's pid and host (flow 1, steps 7 to 9).
 11. `send` releases the lock and prints one line:
     - `started a new turn; logged Q1, Q2` when ids exist;
     - `started a new turn` otherwise.
-12. `send` calls `_run_and_print`. The runner passes `resume=<backend_session_id>`, and the answer is the new user message.
+12. `send` calls `_await_turn` and prints the result of the new turn, as `spawn` does. The worker passes `resume=<backend_session_id>`, and the answer is the new user message.
 
 Example of one log entry in `log.md`:
 
@@ -165,7 +195,7 @@ Files that change:
 The lock and the state decide which one.
 
 ```
-orchestrator      subex send              runner (other process)       files
+orchestrator      subex send              worker (other process)       files
     | send s1.A "x"    |                        |                          |
     |----------------->| lock                   |                          |
     |                  | state == running?      |                          |
@@ -181,13 +211,13 @@ orchestrator      subex send              runner (other process)       files
 ### The decision in `send`
 
 1. `executor.py:send` takes the lock, then reads `exec.json`.
-2. `effective_state` returns `running` only when the record says `running` and the runner is alive (`procs.py:runner_alive`).
+2. `effective_state` returns `running` only when the record says `running` and the worker is alive (`procs.py:runner_alive`).
 3. If the state is `running`, this is case A. `send` appends one line `{"kind": "steer", "text": ..., "now": false}` to `mailbox.jsonl` (`state.py:append_mail`), and prints `queued into the running turn`. The command exits at once.
 4. Any other state is case B. `send` starts a new turn, as in flow 2, and prints `started a new turn`.
 
 ### Why the lock decides
 
-The runner ends a turn under the same lock.
+The worker ends a turn under the same lock.
 This makes the two cases the only two outcomes. See `concurrency.md` for the full list of races.
 
 1. `runner.py:_read` sees that the turn is over, and calls the hook `executor.py:_Turn.finish`.
@@ -202,7 +232,7 @@ So a steer is never lost:
 - if `send` gets the lock before `finish`, `finish` finds the steer in the mailbox;
 - if `send` gets the lock after `finish`, the state is final, and `send` starts a new turn.
 
-### Case A in the runner (a steer that arrives mid-turn)
+### Case A in the worker (a steer that arrives mid-turn)
 
 1. `runner.py:_poll` wakes every 0.3 s (`POLL_SECONDS`).
 2. About every 2 s, `_poll` also writes the heartbeat.
@@ -216,16 +246,17 @@ So a steer is never lost:
 ### Output of the two commands in case A
 
 - The `send` command prints `queued into the running turn` and exits.
-- The original `spawn` or `send` call (the runner) still prints the header and the final result. It is the only call that prints that result.
+- The original `spawn` or `send` call still waits, and it prints the header and the final result. This `send` does not wait for the turn.
+- `subex wait` prints the same result, from `results/<n>.txt` (flow 8).
 
 ### Case B output
 
-- The `send` command prints `started a new turn` (with `; logged ...` when it answered questions), then the header and the result of the new turn.
+- The `send` command prints `started a new turn` (with `; logged ...` when it answered questions). When the new turn ends, it prints the header and the result.
 
 Files that change:
 
-- Case A: `mailbox.jsonl` only. The runner empties it within about 0.3 s.
-- Case B: `exec.json` (running, pid, host), `heartbeat`, `mailbox.jsonl` (emptied).
+- Case A: `mailbox.jsonl` only. The worker empties it within about 0.3 s.
+- Case B: `exec.json` (running, the new worker's pid and host), `message.txt`, `heartbeat`, `mailbox.jsonl` (emptied).
 
 ---
 
@@ -234,7 +265,7 @@ Files that change:
 `--now` interrupts the running turn first, then delivers the message (design P2.7).
 
 ```
-orchestrator     subex send --now        runner                 SDK / CLI
+orchestrator     subex send --now        worker                 SDK / CLI
     | send --now "x"    |                    |                       |
     |------------------>| lock, running      |                       |
     |                   | mail: steer,now=true                       |
@@ -272,7 +303,7 @@ Files that change: `mailbox.jsonl`, `transcript.jsonl`. No other file differs fr
 `cli.py:cmd_stop` calls `executor.py:stop`. `stop` calls `executor.py:_stop`, then prints.
 
 ```
-orchestrator     subex stop                runner                   files
+orchestrator     subex stop                worker                   files
     | stop s1.A      |                         |                        |
     |--------------->| lock; state running?    |                        |
     |                |  append_mail stop ------------------------> mailbox.jsonl
@@ -284,18 +315,18 @@ orchestrator     subex stop                runner                   files
     |<---------------| header + "STOPPED"      | prints header + STOPPED|
 ```
 
-### 5a. Normal path (the runner sees the stop entry)
+### 5a. Normal path (the worker sees the stop entry)
 
 1. `_stop` takes the lock and reads `exec.json`.
    - If the state is not `running`, `_stop` returns nothing. `stop` prints only the header (for example `s1.A reported turn 2`).
-2. The runner is alive, so `_stop` appends `{"kind": "stop"}` to the mailbox and releases the lock.
-3. `_stop` calls `_wait_not_running`. It polls `exec.json` every `STOP_POLL` (0.1 s), for at most `STOP_WAIT` (5 s), while the same runner (same pid and host) still runs the turn.
-4. In the runner, `runner.py:_poll` takes the entry. `_Turn._admit` sets `stopping` in the core object.
+2. The worker is alive, so `_stop` appends `{"kind": "stop"}` to the mailbox and releases the lock.
+3. `_stop` calls `_wait_not_running`. It polls `exec.json` every `STOP_POLL` (0.1 s), for at most `STOP_WAIT` (5 s), while the same worker (same pid and host) still runs the turn.
+4. In the worker, `runner.py:_poll` takes the entry. `_Turn._admit` sets `stopping` in the core object.
 5. `runner.py:_apply` sets `tracker.stopping`, calls `supersede`, and calls `client.interrupt()`.
-   - Later steers are ignored in the runner. The core lists them as dropped.
+   - Later steers are ignored in the worker. The core lists them as dropped.
 6. The interrupted turn gives an error result. `runner.py:_turn_result` maps it to `TurnResult("stopped", "STOPPED", ...)`, because `stopping` is true and the subtype is not `success`.
 7. `_read` calls `_Turn.finish` with `force=True`. The result is final, and the waiting steers move to `dropped`.
-8. `_Turn.store` writes `state: stopped`. The runner process prints the header and `STOPPED` (plus the dropped list).
+8. `_Turn.store` calls `_conclude`. It writes `results/<n>.txt` (the header and `STOPPED`, plus the dropped list) and `state: stopped`. The waiting `spawn` or `send` call prints that file.
 9. `_wait_not_running` sees that the turn is over. `_stop` calls `_kill_runner`, which finds the state not `running` and returns nothing.
 10. `_stop` returns `STOPPED` because the state is `stopped`. `stop` prints:
 
@@ -306,36 +337,36 @@ STOPPED
 
 If the turn ended in another way during the wait (for example the executor reported first), the state is not `stopped`, and `stop` prints only the header.
 
-### 5b. Kill fallback (the runner does not stop in 5 s)
+### 5b. Kill fallback (the worker does not stop in 5 s)
 
 1. `_wait_not_running` times out.
 2. `executor.py:_kill_runner` takes the lock and reads `exec.json` again.
    - If the state is not `running`, or the pid or host changed (a newer turn), it returns nothing.
-3. The runner is alive on this host, so `_kill_runner` calls `procs.py:kill_tree(pid)`. It sends SIGKILL to the runner and all its descendants.
+3. The worker is alive on this host, so `_kill_runner` calls `procs.py:kill_tree(pid)`. It sends SIGKILL to the worker and all its descendants.
 4. `_kill_runner` calls `executor.py:_end_dead_turn` with `TurnResult("stopped", "STOPPED", None)`:
-   - `procs.py:kill_marked` kills every process whose environment holds `SUBEX_EXEC=<exec-id>`. This reaches the CLI, which outlives its runner;
+   - `procs.py:kill_marked` kills every process whose environment holds `SUBEX_EXEC=<exec-id>`. This reaches the CLI, which outlives its worker (`kill_tree` already hits the CLI, as a child of the worker, and the marker catches what it missed);
    - `state.py:take_mail` empties the mailbox, and the steers in it become the dropped list;
-   - `_store` writes `state: stopped`.
+   - `_conclude` writes `results/<n>.txt` and then `state: stopped`.
 5. `stop` prints the header, then `STOPPED` and the `Dropped messages:` list, if any.
-6. The killed runner prints nothing. So `stop` is the only output (design P2.8).
+6. The killed worker prints nothing. The waiting `spawn` or `send` call sees the end of the turn, and it prints `results/<n>.txt`. So `stop` and that call print the same result (design P2.8).
 
-### 5c. A runner on another host
+### 5c. A worker on another host
 
 `stop` cannot send a signal across hosts.
 
-1. `_stop` writes the stop entry. A live runner on the other host reads the mailbox through the shared folder, so it can still stop by itself (flow 5a).
-2. If the runner does not stop in 5 s, `_kill_runner` finds that it is alive (`runner_alive` checks that the heartbeat is younger than 15 s) and that `host` differs from this host.
+1. `_stop` writes the stop entry. A live worker on the other host reads the mailbox through the shared folder, so it can still stop by itself (flow 5a).
+2. If the worker does not stop in 5 s, `_kill_runner` finds that it is alive (`runner_alive` checks that the heartbeat is younger than 15 s) and that `host` differs from this host.
 3. `_kill_runner` raises `the runner on host <host> could not be stopped from here`.
 4. `cli.py:main` prints `subex: the runner on host <host> could not be stopped from here` to stderr and exits 1. Nothing prints on stdout.
 5. The state does not change. The stop entry stays in the mailbox.
 
-If the heartbeat goes stale during the wait, `_kill_runner` treats the runner as dead. It skips the kill and stores `stopped` through `_end_dead_turn`.
+If the heartbeat goes stale during the wait, `_kill_runner` treats the worker as dead. It skips the kill and stores `stopped` through `_end_dead_turn`.
 
-### 5d. A crashed runner
+### 5d. A crashed worker
 
 1. In step 1, `_stop` sees `state: running` but `procs.py:runner_alive` is false.
 2. `_stop` calls `_end_dead_turn` with `TurnResult("error", CRASHED, None)` at once, under the lock. It writes no stop entry and does not wait.
-3. `_end_dead_turn` kills the marked processes, empties the mailbox, and stores `state: error`.
+3. `_end_dead_turn` kills the marked processes, empties the mailbox, and stores `state: error` and `results/<n>.txt`.
 4. `stop` prints:
 
 ```
@@ -349,24 +380,27 @@ Files that change in flow 5:
 
 - `mailbox.jsonl`: gets the stop entry in 5a, 5b, and 5c. It is emptied in 5a, 5b, and 5d.
 - `exec.json`: `state` is `stopped` (5a, 5b) or `error` (5d); `turns` +1; `pid` and `host` null. The state does not change in 5c.
+- `results/<n>.txt`: written in 5a, 5b, and 5d.
 
 ---
 
 ## 6. Crash and resume
 
-A runner can die without a store step, for example after SIGKILL or a power loss.
-Then `exec.json` still says `running`, and the `pid` and `host` of the dead runner.
+A worker can die without a store step, for example after SIGKILL, a cgroup kill, or a power loss.
+Then `exec.json` still says `running`, and the `pid` and `host` of the dead worker.
+A worker that cannot start (for example, it cannot import the package) dies at once, and its `worker.log` holds the error.
+A death of the `spawn` or `send` call is not a crash: the worker goes on (flow 1).
 
-### How the code detects a dead runner
+### How the code detects a dead worker
 
-`executor.py:effective_state` runs on each read of the state (`send`, `status`, and the header line).
+`executor.py:effective_state` runs on each read of the state (`send`, `status`, and the header line). The call that waits for a turn, `wait`, and `stop` check it too.
 It returns `error` when the record says `running` and `procs.py:runner_alive` is false.
 
 - `runner_alive` returns false when `pid` is null.
 - Same host: it returns whether the pid exists (`procs.py:pid_exists`, which uses `os.kill(pid, 0)`).
 - Other host: it returns whether `heartbeat` holds a time that is younger than 15 s (`procs.py:heartbeat_fresh`). It reads the file content, not the mtime, because NFS caches attributes.
 
-`exec.json` is not changed by this detection. Only the printed state changes:
+`effective_state` does not change `exec.json`. Only the printed state changes:
 
 ```
 $ subex status s1
@@ -374,6 +408,18 @@ s1.A	error	0	sonnet	2026-01-01T10:00:00+00:00
 ```
 
 (Columns are separated by a tab: id, state, turns, model, updated. See `executor.py:status_lines`.)
+
+### Who ends a dead turn
+
+The first of these takes the lock and finds the dead worker:
+
+- the waiting `spawn` or `send` call, in `_await_turn` (flow 1, step 23);
+- `subex wait` (flow 8), which uses `_await_turn` too;
+- `subex stop` (flow 5d).
+
+Each of them calls `executor.py:_end_dead_turn` with `TurnResult("error", CRASHED, None)`. It kills the marked processes, empties the mailbox, writes `results/<n>.txt`, and stores `state: error`.
+The result text is `the runner had crashed; the turn ended without a result`, followed by a `Dropped messages:` list when the mailbox held steers.
+The later callers find the stored result and print it.
 
 ### What `send` does
 
@@ -384,26 +430,27 @@ orchestrator     subex send               files / processes
     |                    | effective_state -> error (record.state is running)
     |                    | kill_marked --------> kills the orphan CLI
     |                    | take_mail ----------> mailbox emptied, entries lost
-    |                    | exec.json: running, new pid and host
+    |                    | _start_turn: new worker, exec.json running, new pid and host
     |<-- "started a new turn"
-    |                    | _run_and_print: resume the session
+    |                    | _await_turn: wait for the new worker
 ```
 
 1. `executor.py:send` takes the lock. `effective_state` returns `error`.
 2. The record still says `running`, so `send` calls `procs.py:kill_marked(exec-id)`.
    - It scans `/proc/<pid>/environ` and sends SIGKILL to each process of this user that has `SUBEX_EXEC=<exec-id>`.
-   - Why: the CLI outlives its runner, and it must not write to the session while the new turn resumes it.
+   - Why: the CLI outlives its worker, and it must not write to the session while the new turn resumes it.
    - `kill_marked` skips its own pid.
-3. `send` calls `state.py:take_mail`. The entries that the dead runner left belong to no turn, so `send` drops them. It does not list them.
-4. `send` writes `state: running` with its own pid and host, and a new heartbeat.
+3. `send` calls `state.py:take_mail`. The entries that the dead worker left belong to no turn, so `send` drops them. It does not list them.
+4. `send` sets `state: running` and calls `_start_turn`: a new heartbeat, a new worker, and `exec.json` with the new worker's pid and host.
    - It does not log answers, because the state was `error`, not `asking`.
-5. `send` prints `started a new turn`, then runs the turn.
+5. `send` prints `started a new turn`, then waits for the turn and prints its result.
+6. A call that still waited for the dead turn finds a new turn in `exec.json`, and no result file for its own turn. It prints the header of the current record and the crash text.
 
-If the stored state is `error` (the runner stored an error), `kill_marked` is not called. The CLI is already gone because the runner closed it.
+If the stored state is `error` (the worker stored an error), `kill_marked` is not called. The CLI is already gone because the worker closed it.
 
 ### How the session resumes
 
-1. The record keeps `backend_session_id`. The runner stored it at the init message (flow 1, step 14), so it exists even after a crash in the first turn that got past the init.
+1. The record keeps `backend_session_id`. The worker stored it at the init message (flow 1, step 20), so it exists even after a crash in the first turn that got past the init.
 2. `runner.py:build_options` passes `resume=record.backend_session_id`.
 3. If the session id is null (the crash came before the init message), the new turn starts a new session. This is the same code path as a first turn.
 4. `_Tracker` counts the user message echo and the result as in flow 1. The resumed CLI can emit an extra result first. The tracker needs a result after the echo, so it ignores that one (design P2.7).
@@ -412,11 +459,11 @@ If the stored state is `error` (the runner stored an error), `kill_marked` is no
 Other crash causes that end in `error` without a crash of the process:
 
 - `runner.py:run_turn` catches an exception and returns `TurnResult("error", "runner error: <e>", session_id)`.
-- `executor.py:_run_and_print` catches an exception from the backend with the same text.
+- `executor.py:_run_and_store` catches an exception from the backend with the same text.
 - `_Turn.store` calls `finish(fallback, force=True)` when the backend never called `finish`.
 - If `_read` finds no result, it returns `the turn ended without a result`.
 
-In these cases the state is stored as `error`, the command prints `<exec-id> error turn <n>` and the error text, and the next `send` starts a new turn with no kill step.
+In these cases the worker stores the state `error` and `results/<n>.txt`, the waiting call prints `<exec-id> error turn <n>` and the error text, and the next `send` starts a new turn with no kill step.
 
 ---
 
@@ -425,7 +472,7 @@ In these cases the state is stored as `error`, the command prints `<exec-id> err
 A blocked call -> QUESTION -> `subex allow` -> `send` (design P4.4).
 
 ```
-executor(CLI)     runner/SDK              orchestrator           subex allow / send
+executor(CLI)     worker/SDK              orchestrator           subex allow / send
     | tool call blocked |                       |                       |
     |------------------>| deny_call: DENY_MESSAGE                       |
     |<------------------|  (or auto classifier blocks)                  |
@@ -463,5 +510,23 @@ granted Bash(git push:*) to s1.A; applies from its next turn
 
 Files that change: `allow.json` (a JSON list of rule strings), then the files of flow 2.
 
-Why a grant does not apply to a running turn: the runner reads `allow.json` once, when it builds the options at the start of the turn (design P4.4).
+Why a grant does not apply to a running turn: the worker reads `allow.json` once, when it builds the options at the start of the turn (design P4.4).
 
+---
+
+## 8. Wait: read the result of a turn from disk
+
+`subex wait <exec-id>` prints what `spawn` and `send` print for a turn (design P2.1).
+Use it after the call that started the turn died, after a loss of context, or after a switch of the orchestrator harness.
+
+Steps (`cli.py:cmd_wait` calls `executor.py:wait`):
+
+1. `wait` takes the lock, reads `exec.json`, and releases the lock. An unknown executor gives `subex: unknown executor: <exec-id>`.
+2. The record says `running` (also when the worker is dead):
+   - `wait` calls `_await_turn` with the pid and host in the record and with `turns` of the record, as in flow 1, steps 22 to 24.
+   - A dead worker ends the turn as a crash (flow 6).
+   - `wait` prints the content of `results/<turns + 1>.txt`.
+3. The record says anything else (`asking`, `reported`, `stopped`, `error`): `wait` prints `results/<turns>.txt`, the last result.
+4. If that file does not exist (a new executor has no turn yet), `wait` raises `<exec-id> has no result yet`. `cli.py:main` prints it as `subex: <message>` on stderr and exits 1.
+
+Files that change: none, except the crash path in step 2.

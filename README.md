@@ -74,8 +74,10 @@ To watch the executors yourself:
 
 - `subex sessions` lists the sessions, newest first.
 - `subex status <session>` shows one line per executor.
+- `subex wait <executor-id>` waits for a running turn and prints its result.
 - `subex log <executor-id> -f` follows an executor's transcript.
 
+A turn runs in a detached worker process, so it keeps running when the orchestrator's command is killed or its harness changes.
 State lives in `~/.local/state/subagent-executor/`, outside your repo.
 
 ## Learn more

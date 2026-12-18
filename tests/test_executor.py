@@ -1,5 +1,6 @@
 import json
 import os
+import signal
 import subprocess
 import sys
 import threading
@@ -18,6 +19,18 @@ from subagent_executor.lock import file_lock
 from subagent_executor.records import ExecRecord, TurnHooks, TurnResult
 
 TWO_QUESTIONS = "QUESTION\nQ: Which path?\nContext: a.py:3\nOptions: x, y\nDefault: x\n\nQ: Delete b?\nDefault: no\n"
+
+
+@pytest.fixture(autouse=True)
+def inline_worker(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Run each turn's worker in a thread of the test process, instead of a detached process."""
+
+    def launch(exec_id: str, folder: Path) -> int:
+        threading.Thread(target=executor.run_worker, args=(exec_id,), daemon=True).start()
+        return os.getpid()
+
+    monkeypatch.setattr(executor, "_launch", launch)
+    monkeypatch.setattr(executor, "WAIT_POLL", 0.01)
 
 
 @pytest.fixture
@@ -604,3 +617,68 @@ def test_bad_exec_id(capsys):
         main(["send", "nodot", "hi"])
     assert e.value.code == 1
     assert capsys.readouterr().err.startswith("subex: bad executor id: nodot")
+
+
+def test_wait_running_turn(capsys, xdg, fake):
+    """A turn started by another call (its spawn died) is awaited; wait prints the same output."""
+    eid = spawned(capsys, fake)
+    folder = xdg / eid.split(".")[0] / "A"
+    release = threading.Event()
+    fake.replies.append(lambda hooks: release.wait(5) and done("REPORT\nlate"))
+    with file_lock(folder / "lock"):
+        rec = executor.state.read_exec(folder)
+        rec.state = "running"
+        executor._start_turn(eid, folder, rec, "again")
+    threading.Timer(0.2, release.set).start()
+    assert run(capsys, "wait", eid) == [f"{eid} reported turn 2", "REPORT", "late"]
+
+
+def test_wait_idle_prints_last_result(capsys, xdg, fake):
+    eid = spawned(capsys, fake, "REPORT\nfirst")
+    assert run(capsys, "wait", eid) == [f"{eid} reported turn 1", "REPORT", "first"]
+
+
+def test_wait_without_result(capsys, xdg, fake):
+    sid = new_session(capsys)
+    folder = xdg / sid / "A"
+    folder.mkdir()
+    executor.state.write_exec(folder, ExecRecord("claude", "m", 5, "/", state="reported"))
+    with pytest.raises(SystemExit) as e:
+        main(["wait", f"{sid}.A"])
+    assert e.value.code == 1
+    assert "no result yet" in capsys.readouterr().err
+
+
+def test_detach_survives_ignored_sigchld_and_closes_fds(tmp_path: Path):
+    """With SIGCHLD ignored the wait on the middle child fails; the pid must still come back. Inherited fds are closed."""
+    leaked = os.open(os.devnull, os.O_RDONLY)
+    os.set_inheritable(leaked, True)
+    log = tmp_path / "out.log"
+    code = f"import os, sys; print(os.environ['PYTHONPATH']); print(os.path.exists('/proc/self/fd/{leaked}'))"
+    old = signal.signal(signal.SIGCHLD, signal.SIG_IGN)
+    try:
+        pid = procs.detach([sys.executable, "-c", code], tmp_path, log, {**os.environ, "PYTHONPATH": "x"})
+    finally:
+        signal.signal(signal.SIGCHLD, old)
+        os.close(leaked)
+    deadline = time.monotonic() + 10
+    while log.read_text().count("\n") < 2 and time.monotonic() < deadline:
+        time.sleep(0.05)
+    assert pid > 0
+    assert log.read_text().splitlines() == ["x", "False"]
+
+
+def test_conclude_writes_result_before_exec_json(capsys, xdg, fake, monkeypatch: pytest.MonkeyPatch):
+    """A worker that dies on the exec.json write leaves the result file behind."""
+    sid = new_session(capsys)
+    fake.replies.append(TurnResult("done", "first", "sess-1"))
+    run(capsys, "spawn", f"{sid}.A", "--model", "m", "x")
+    folder = xdg / sid / "A"
+
+    def die(*args) -> None:
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(executor.state, "write_exec", die)
+    with pytest.raises(KeyboardInterrupt):
+        executor._conclude(f"{sid}.A", folder, executor.state.read_exec(folder), TurnResult("done", "second", None), [])
+    assert "second" in (folder / "results" / "2.txt").read_text()

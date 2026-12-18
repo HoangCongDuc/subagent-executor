@@ -57,16 +57,36 @@ Why a CLI and not an MCP server: every harness has a shell, the state stays in p
 
 ## P2. Interaction protocol
 
-### P2.1 One call runs one turn
+### P2.1 One call starts one turn, and a worker runs it
 
-`subex spawn` and `subex send` each run one executor turn.
+`subex spawn` and `subex send` each start one executor turn.
 The call exits when the turn ends, and it prints the result of that turn.
 The one exception is `subex send` in steer mode (P2.7), which returns at once.
 
 - In Claude Code, the orchestrator runs the call in the background. When the call exits, the harness wakes the orchestrator with the output.
 - In a harness without background commands, the orchestrator runs the call in the foreground. The call blocks, but it works.
 
-Why: there is no separate wait command, so the orchestrator cannot forget to wait and leave an executor stuck.
+The turn runs in a worker, a process that is not a child of the call:
+
+- Under the executor lock, the call writes `message.txt` and the heartbeat, starts the worker, and writes `exec.json` with the worker's pid and host. The worker is `python -m subagent_executor.worker <exec-id>`.
+- `procs.detach` starts the worker with a double fork and `setsid`. The worker has the parent pid 1 and its own session, so a kill of the call's process group or process tree misses it.
+- The worker's working folder is the executor folder, its stdin is `/dev/null`, its output goes to `<exec>/worker.log`, and it inherits no other file descriptor. `PYTHONPATH` makes the package importable.
+- The worker first waits for the lock. It runs the turn only when `exec.json` names its own pid and host. Otherwise it exits: the call died before the handoff.
+- The worker runs the turn and the loop of drained steers (P2.7). It stores the text that the call prints in `<exec>/results/<turn>.txt` first, then it stores the final state in `exec.json`.
+- The call polls `exec.json` about every 0.3 s while the turn (worker pid, host, turn count at its start) runs and the worker is alive. Then it prints `results/<turn>.txt`. When the worker died, the call ends the turn as an ERROR through the crash path (P2.9).
+
+So a turn runs to its end when the call dies: SIGKILL, SIGTERM, a harness time limit, a kill of a process group or tree, or a switch of the orchestrator harness.
+
+`subex wait <exec-id>` reattaches to a turn:
+
+- When a turn runs, it blocks until the turn ends, and it prints what `spawn` and `send` print.
+- When the executor is idle, it prints the last result.
+- When no result exists yet, it fails with an error and exit code 1.
+
+Why: the turn must not depend on the life of one command. The orchestrator can lose a call, its context, or its harness, and `subex status` plus `subex wait` find the turn again.
+
+Limit: the worker does not survive a kill of its whole cgroup (a systemd scope, `KillUserProcesses`), a PID-namespace sandbox that kills its members, or a subreaper that kills its descendants. The turn then ends as an ERROR (P2.9).
+Executors still cannot run `subex` (P5.3).
 
 ### P2.2 Turn results
 
@@ -74,7 +94,7 @@ Each turn ends with exactly one result:
 
 - QUESTION: the executor needs an answer before it can continue.
 - REPORT: the executor finished its task.
-- ERROR: the runner failed, for example a crash or the turn limit. `subagent-executor` writes this result, not the executor.
+- ERROR: the turn failed, for example a crash or the turn limit. `subagent-executor` writes this result, not the executor.
 - STOPPED: the orchestrator ran `subex stop` (P2.8). `subagent-executor` writes this result, not the executor.
 
 The session stays resumable after a REPORT, a STOPPED, or an ERROR, so a follow-up goes to the same executor with its context.
@@ -130,48 +150,48 @@ Why: the full transcript stays in the state folder, so the orchestrator's contex
 
 ### P2.7 Mid-turn steering
 
-The runner watches a mailbox file while the turn runs.
+The worker watches a mailbox file while the turn runs.
 
 1. `subex send` writes the message to the mailbox when a turn is running.
-2. The runner reads the mailbox and calls `client.query(msg)`. The SDK delivers the message after the current tool calls finish.
-3. With `--now`, the runner calls `client.interrupt()` first, then sends the message. Use it for a hard redirect.
+2. The worker reads the mailbox and calls `client.query(msg)`. The SDK delivers the message after the current tool calls finish.
+3. With `--now`, the worker calls `client.interrupt()` first, then sends the message. Use it for a hard redirect.
 
 `subex send` therefore has one meaning for the orchestrator: it steers the executor if a turn is running, and otherwise it starts a new turn.
 
-The runner exits only when two conditions hold:
+The worker exits only when two conditions hold:
 
 - the turn result has arrived;
 - the mailbox is empty.
 
 One lock per executor covers two steps:
 
-- the runner checks the mailbox, then marks the executor not running;
+- the worker checks the mailbox, then marks the executor not running;
 - `subex send` checks the state, then writes the mailbox.
 
-Why: without the lock, a message that arrives just after the last check of the runner stays stuck in the mailbox.
+Why: without the lock, a message that arrives just after the last check of the worker stays stuck in the mailbox.
 
-Mechanism in the runner:
+Mechanism in the worker:
 
-- The runner passes the CLI flag `--replay-user-messages` (through `extra_args`).
-  - The CLI echoes each user message, with the uuid that the runner gave it, when it consumes the message.
-  - A turn ends only when every message that the runner sent has been echoed and a result has arrived after the last echo.
+- The worker passes the CLI flag `--replay-user-messages` (through `extra_args`).
+  - The CLI echoes each user message, with the uuid that the worker gave it, when it consumes the message.
+  - A turn ends only when every message that the worker sent has been echoed and a result has arrived after the last echo.
   - Why: a late steer gets its own result, and after a kill a resumed session can emit an extra empty result first.
-- The mailbox is `<state>/<exec>/mailbox.jsonl`. Its entries have the kind `steer` (with a `now` flag) or `stop`. A poller in the runner reads it about every 0.3 s.
-- After `--now`, the runner ignores the `error_during_execution` result of the interrupted turn.
-- At the end of a turn, the runner holds the per-executor lock from the mailbox check, through the close of the client, until it stores the final state.
+- The mailbox is `<state>/<exec>/mailbox.jsonl`. Its entries have the kind `steer` (with a `now` flag) or `stop`. A poller in the worker reads it about every 0.3 s.
+- After `--now`, the worker ignores the `error_during_execution` result of the interrupted turn.
+- At the end of a turn, the worker holds the per-executor lock from the mailbox check, through the close of the client, until it stores the final state.
   - Why: closing the client can take seconds while the CLI flushes the session file, and a new turn must not resume the session before that.
 - If the poller fails, or any other exception happens, the turn ends with ERROR. The state never stays `running`.
 
 Two cases can happen:
 
-- Case A: `subex send` takes the lock first and sees `running`. It writes the mailbox, and the runner finds the message and continues the turn. `subex send` returns at once and prints one line: "queued into the running turn". Only the running call prints the turn result.
+- Case A: `subex send` takes the lock first and sees `running`. It writes the mailbox, and the worker finds the message and continues the turn. `subex send` returns at once and prints one line: "queued into the running turn". Only the running call prints the turn result.
   - Why: the harness does not wake the orchestrator twice for one turn.
-- Case B: the runner takes the lock first, finds the mailbox empty, marks the executor not running, and exits with its report. Then `subex send` sees `not running` and starts a new turn itself. It waits for the result of that turn, and it prints that result.
+- Case B: the worker takes the lock first, finds the mailbox empty, marks the executor not running, and exits with its report. Then `subex send` sees `not running` and starts a new turn. It waits for the result of that turn, and it prints that result.
 
 The first output line of `subex send` says which case happened: "queued into the running turn" or "started a new turn".
 So the orchestrator knows whether the report that it already has saw the message.
 
-Rule in `protocol.md`: the orchestrator always runs `subex send` in the background, because in case B `subex send` runs a whole turn.
+Rule in `protocol.md`: the orchestrator always runs `subex send` in the background, because in case B `subex send` waits for a whole turn.
 
 The user can also run `subex send` from their own terminal, to correct an executor directly.
 
@@ -181,24 +201,25 @@ The user can also run `subex send` from their own terminal, to correct an execut
 
 - The turn ends, and `subagent-executor` writes the result STOPPED and sets the state to `stopped`.
 - The session stays resumable, and a later `subex send` continues it with full context.
-- A `stop` entry in the mailbox makes the runner call `interrupt()`.
-- `stop` waits up to 5 s for the same runner (same pid) to finish.
-- Then it kills the runner's process tree and every process that carries the env marker `SUBEX_EXEC=<exec-id>`.
-- If the runner runs on another host, `stop` cannot kill it. It says so and leaves the state unchanged.
+- A `stop` entry in the mailbox makes the worker call `interrupt()`.
+- `stop` waits up to 5 s for the same worker (same pid) to finish.
+- Then it kills the worker's process tree (the worker and its `claude` child) and every process that carries the env marker `SUBEX_EXEC=<exec-id>`.
+- If the worker runs on another host, `stop` cannot kill it. It says so and leaves the state unchanged.
 - A stop wins over waiting steers.
   - Steers that were queued but never delivered (after a stop or an ERROR) are listed in the result text as dropped messages.
-- When `stop` had to kill the runner, the background spawn or send call prints nothing, and the output of `stop` is the result.
+- When `stop` had to kill the worker, `stop` stores the result file. `stop` prints the result, and the waiting spawn or send call prints it from the file.
 
 Why: this copies how a Claude Code subagent that the orchestrator stopped with TaskStop can be continued later with SendMessage.
 
 ### P2.9 Crash detection
 
-- `exec.json` stores the runner pid and host.
-- On the same host, the runner is alive if the pid exists.
-- On another host, the runner is alive if its heartbeat file `<state>/<exec>/heartbeat` is younger than 15 s.
-  - The runner writes the time atomically about every 2 s, and once when the turn starts.
-- A record in `running` whose runner is dead shows as `error`.
-- Before the next turn, `send` kills the processes that carry `SUBEX_EXEC=<exec-id>` (the orphan CLI). `stop` does the same for a crashed runner.
+- `exec.json` stores the pid and host of the worker, which runs the turn (P2.1).
+- On the same host, the worker is alive if the pid exists.
+- On another host, the worker is alive if its heartbeat file `<state>/<exec>/heartbeat` is younger than 15 s.
+  - The worker writes the time atomically about every 2 s, and once when the turn starts.
+- A record in `running` whose worker is dead shows as `error`.
+- A waiting call, `wait`, or `stop` that finds a dead worker ends the turn as an ERROR with the text "the runner had crashed; the turn ended without a result". It kills the processes that carry `SUBEX_EXEC=<exec-id>` (the orphan CLI), empties the mailbox, writes the result file, and stores the state `error`.
+- Before the next turn, `send` kills the marked processes too, because the `claude` child outlives a dead worker.
 
 ## Commands
 
@@ -207,6 +228,7 @@ subex init [--scratch <path>]                         # create a session, print 
 subex sessions                                        # list recent sessions
 subex spawn s3f2.A [--backend <name>] [--agent <name>] [--bash-max <duration>] --model <m> "brief"
 subex send s3f2.A [--now] "msg"                       # steer if running, else start a new turn (P2.7)
+subex wait s3f2.A                                     # wait for the running turn, print its result (P2.1)
 subex allow s3f2.A "<permission rule>"                # grant a permission to one executor
 subex note s3f2 "fact"                                # add a fact to the shared log
 subex status s3f2                                     # one line per executor
@@ -267,10 +289,11 @@ The executor prompt says:
 
 This section and P5 describe the `claude` backend, which is the only backend in v1.
 The Agent SDK is the executor side of this backend.
+In P4 and P5, "the runner" is the backend code in `runner.py`. It runs inside the worker (P2.1).
 
 ### P4.1 Session lifecycle
 
-- Each runner opens one `ClaudeSDKClient` in streaming mode. Steering (P2.7) needs streaming mode.
+- Each turn opens one `ClaudeSDKClient` in streaming mode. Steering (P2.7) needs streaming mode.
 - On the first turn, the runner saves the `session_id` from the init message.
 - On later turns, the runner passes `resume=session_id`.
 - `subagent-executor` holds one lock file per executor, so two processes never write the same session.
@@ -472,10 +495,11 @@ For long unattended runs, the user can create a long-lived token with `claude se
 ## Code layout
 
 - `cli.py`: the commands.
-- `executor.py`: turns, states, send and stop.
+- `executor.py`: turns, states, send, wait and stop. It holds both sides of a turn: the call (`spawn`, `send`) and the worker (`run_worker`).
+- `worker.py`: the entry point of the detached worker (P2.1).
 - `state.py`: folders, `exec.json`, the log, the mailbox, `allow.json`.
 - `records.py`: shared types.
-- `procs.py`: liveness, heartbeat, kill.
+- `procs.py`: liveness, heartbeat, kill, detach.
 - `lock.py`: the per-executor lock.
 - `transcript.py`: the transcript file.
 - `prompts/`: `protocol.md`, `executor-protocol.md`.

@@ -21,6 +21,9 @@ The root is `${XDG_STATE_HOME:-~/.local/state}/subagent-executor/`.
       mailbox.jsonl
       allow.json
       heartbeat
+      message.txt
+      worker.log
+      results/<n>.txt         one file per ended turn
       lock
 ```
 
@@ -32,16 +35,19 @@ The root is `${XDG_STATE_HOME:-~/.local/state}/subagent-executor/`.
 
 ### Executor files
 
-- **`exec.json`**: the executor record: backend, model, agent, working folder, SDK session id, state, turn count, runner pid and host, and the questions that wait for an answer. The core rewrites it whole (through a temp file) under the lock.
+- **`exec.json`**: the executor record: backend, model, agent, working folder, SDK session id, state, turn count, worker pid and host (set only while a turn runs), and the questions that wait for an answer. The core rewrites it whole (through a temp file) under the lock.
 - **`transcript.jsonl`**: every raw SDK message, one JSON object per line, plus one `Prompt` line with the message that starts each turn. Steers appear through the CLI's echo of each user message. `subex log` reads it.
-- **`mailbox.jsonl`**: the entries that `send` and `stop` leave for a running turn: steers and stops. The runner empties it.
-- **`allow.json`**: the permission rules that `subex allow` granted. The runner passes them at the start of every turn.
-- **`heartbeat`**: the time of the runner's last sign of life, written about every 2 s. Only a reader on another host uses it.
+- **`mailbox.jsonl`**: the entries that `send` and `stop` leave for a running turn: steers and stops. The worker empties it.
+- **`allow.json`**: the permission rules that `subex allow` granted. The worker passes them at the start of every turn.
+- **`heartbeat`**: the time of the worker's last sign of life, written about every 2 s. Only a reader on another host uses it.
+- **`message.txt`**: the message of the turn that runs (the brief, an answer, or a follow-up). The call writes it, and the worker reads it.
+- **`worker.log`**: the stdout and stderr of the worker. It is empty unless the worker itself fails, for example when it cannot import the package.
+- **`results/<n>.txt`**: the exact text that `spawn` and `send` print for turn `n`: the header line, then the final message and the dropped list. It is written before `exec.json` shows the turn as ended. `subex wait` prints it.
 - **`lock`**: the per-executor lock file. See `concurrency.md`.
 
 ## Scratch folder
 
-- Each executor gets one scratch folder for its temp files. The runner sets `TMPDIR` to it.
+- Each executor gets one scratch folder for its temp files. The worker sets `TMPDIR` to it.
 - With `subex init --scratch <path>`, it is `<path>/<name>/`, inside the orchestrator's own working folder.
 - Without `--scratch`, it is `<session>/scratch/<name>/`.
 
@@ -49,7 +55,7 @@ The root is `${XDG_STATE_HOME:-~/.local/state}/subagent-executor/`.
 
 The root is `${XDG_CONFIG_HOME:-~/.config}/subagent-executor/`. The file is optional.
 
-- **`oauth_token`**: a long-lived token from `claude setup-token`, with `chmod 600`. The runner passes it only to executor processes.
+- **`oauth_token`**: a long-lived token from `claude setup-token`, with `chmod 600`. The worker passes it only to executor processes.
 
 ## Files outside subex
 

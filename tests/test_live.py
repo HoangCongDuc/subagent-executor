@@ -2,6 +2,7 @@
 
 import json
 import os
+import signal
 import subprocess
 import sys
 import time
@@ -128,24 +129,49 @@ def test_stop_then_resume(work: Path, xdg: Path):
 
 
 def test_crash_then_resume(work: Path, xdg: Path):
-    """Kill the runner and its CLI mid-turn; the session id was saved early, so send resumes it."""
+    """Kill the detached worker (the runner) mid-turn; the session id was saved early, so send resumes it."""
     sid = subex(work, "init")[0]
     folder = xdg / sid / "A"
     spawn = subex_bg(work, "spawn", f"{sid}.A", "--model", "haiku", SECRET.format(word="GIRAFFE"))
     wait_for(tool_started(folder))
     assert json.loads((folder / "exec.json").read_text())["backend_session_id"]
-    procs.kill_tree(spawn.pid)
-    spawn.wait(timeout=10)
+    procs.kill_tree(json.loads((folder / "exec.json").read_text())["pid"])
+    assert finish_any(spawn) is not None
     assert subex(work, "status", sid)[0].split("\t")[1] == "error"
     out = subex(work, "send", f"{sid}.A", RECALL)
-    assert out[:2] == ["started a new turn", f"{sid}.A reported turn 1"], out
+    assert out[:2] == ["started a new turn", f"{sid}.A reported turn 2"], out
     assert "GIRAFFE" in "\n".join(out[2:]), out
+
+
+def finish_any(proc: subprocess.Popen) -> int:
+    """Wait for the CLI to exit, whatever its code (it waits on the worker's turn)."""
+    proc.communicate(timeout=60)
+    return proc.returncode
+
+
+def test_turn_survives_killed_cli(work: Path, xdg: Path):
+    """Detached worker: SIGKILL the spawn CLI's process group mid-turn; `wait` still gets the report."""
+    sid = subex(work, "init")[0]
+    folder = xdg / sid / "A"
+    spawn = subprocess.Popen(
+        [*CMD, "spawn", f"{sid}.A", "--model", "haiku", SLOW],
+        cwd=work, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True,
+    )
+    wait_for(tool_started(folder))
+    os.killpg(spawn.pid, signal.SIGKILL)
+    spawn.communicate(timeout=10)
+    out = subex(work, "wait", f"{sid}.A")
+    assert out[0] == f"{sid}.A reported turn 1", out
+    assert json.loads((folder / "exec.json").read_text())["state"] != "error"
+    assert subex(work, "status", sid)[0].split("\t")[1] != "error"
 
 
 def subex_with_agents(cwd: Path, agents_dir: Path, *args: str) -> list[str]:
     """Run the CLI in a new process whose user agents folder is `agents_dir` (HOME stays, so the login works)."""
     code = (
-        "import sys; from pathlib import Path; "
+        "import os, sys, threading; from pathlib import Path; from subagent_executor import executor; "
+        # the worker runs as a thread of this process, so it sees the patch below
+        "executor._launch = lambda i, f: threading.Thread(target=executor.run_worker, args=(i,)).start() or os.getpid(); "
         "from subagent_executor.backends.claude import profiles as agents; "
         "agents.user_agents_dir = lambda: Path(sys.argv[1]); "
         "from subagent_executor.cli import main; main(sys.argv[2:])"

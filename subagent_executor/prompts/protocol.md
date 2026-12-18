@@ -6,9 +6,12 @@ Executors can ask you questions, and you answer them with one short message.
 
 ## Run commands in the background
 
-`spawn` and `send` each run one whole executor turn, and they exit when the turn ends.
+`spawn` and `send` each start one executor turn, wait for it, and exit when the turn ends.
 Always run them in the background if your harness can notify you when a command exits.
 If it cannot, run them in the foreground and wait.
+
+The turn runs in its own process, not in the call.
+If the call dies, the turn keeps running. See "Recover after a lost call".
 
 ## Start
 
@@ -35,7 +38,7 @@ The message is one of four results:
 
 - REPORT: the executor finished. Read the report and its assumptions.
 - QUESTION: the executor needs an answer. Each question starts with a line `Q:`.
-- ERROR: the runner failed, for example a crash or the turn limit. Read the message, then decide: `send` to continue, or fix the cause.
+- ERROR: the turn failed, for example a crash or the turn limit. Read the message, then decide: `send` to continue, or fix the cause.
 - STOPPED: you stopped the turn. The executor stays resumable.
 
 After any result, `send` continues the same executor with its full context.
@@ -60,12 +63,23 @@ Add `--now` to interrupt the current work first. Use it only for a hard change o
 The first output line says what happened:
 
 - "queued into the running turn": the running turn got your message. `send` returns at once. The report of the running call will cover the message.
-- "started a new turn": the executor was idle, and `send` ran a new turn and prints its result. When it answered questions, the line adds "; logged Q7, Q8".
+- "started a new turn": the executor was idle, and `send` started a new turn and prints its result when the turn ends. When it answered questions, the line adds "; logged Q7, Q8".
 
 With "queued", wait for the running call to exit; its result covers your message.
 One exception: when the turn ends with ERROR or STOPPED, a queued message may never reach the executor.
 The result then ends with "Dropped messages:" and lists them. Send them again if you still need them.
 With "started a new turn", a report that you got earlier did not see your message; the new result does.
+
+## Recover after a lost call
+
+Do this after a `spawn` or `send` call died, after you lost your context, or after you switched harness.
+
+1. Run `subex status s3f2`. It shows one line per executor.
+2. For each executor with the state `running`, run `subex wait s3f2.A` in the background.
+   It blocks until the turn ends, then prints what `spawn` and `send` print.
+3. `subex wait` on an idle executor prints its last result.
+   Use this to read a result that you missed.
+4. `subex wait` exits with an error when the executor has no result yet.
 
 ## Permissions
 
@@ -78,9 +92,10 @@ A blocked tool call comes back as a QUESTION that names the rule.
 ## Other commands
 
 - `subex status s3f2`: one line per executor. Use it to see who is running.
+- `subex wait s3f2.A`: wait for the running turn and print its result. See "Recover after a lost call".
 - `subex stop s3f2.A`: stop the running turn. The executor stays resumable.
-  When the runner does not stop within a few seconds, `stop` kills it.
-  Then the background `spawn` or `send` call prints nothing, and the output of `stop` is the result.
+  When the turn does not stop within a few seconds, `stop` kills its process.
+  `stop` prints the result, and the waiting `spawn` or `send` call prints it too.
 - `subex log s3f2.A`: the full transcript. It is large. Read it only when you need it, for example to debug a bad result.
 
 ## Parallel executors
