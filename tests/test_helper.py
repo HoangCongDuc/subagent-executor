@@ -22,6 +22,10 @@ def test_agents_json_has_name_description_prompt_no_model() -> None:
     assert "https://code.claude.com/docs/en/agent-sdk/python" in agent["prompt"]
 
 
+def test_design_doc_exists() -> None:
+    assert helper.design_doc().is_file()
+
+
 def test_state_root_uses_xdg(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("XDG_STATE_HOME", "/x")
     assert helper.state_root() == Path("/x/subagent-executor")
@@ -30,13 +34,24 @@ def test_state_root_uses_xdg(monkeypatch: pytest.MonkeyPatch) -> None:
 def test_command_line(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("XDG_STATE_HOME", "/x")
     cmd = helper.build_command("why?", "abc")
-    assert cmd[:4] == ["claude", "-p", "--permission-mode", "auto"]
+    assert cmd[:4] == [helper.claude_path(), "-p", "--permission-mode", "auto"]
     assert "--model" not in cmd
     assert cmd[cmd.index("--agent") + 1] == helper.AGENT_NAME
     assert cmd[cmd.index("--resume") + 1] == "abc"
     assert cmd.count("--add-dir") == 2 and "/x/subagent-executor" in cmd
     assert cmd[-1] == "why?"
     assert "--resume" not in helper.build_command("why?", None)
+
+
+def test_claude_path_prefers_bundled(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(helper, "sdk_dir", lambda: None)
+    assert helper.claude_path() == "claude"
+    monkeypatch.setattr(helper, "sdk_dir", lambda: tmp_path)
+    assert helper.claude_path() == "claude"
+    bundled = tmp_path / "_bundled" / "claude"
+    bundled.parent.mkdir()
+    bundled.touch()
+    assert helper.claude_path() == str(bundled)
 
 
 def test_main_prints_header(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:

@@ -22,3 +22,6 @@ build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
 packages = ["subagent_executor"]
+
+[tool.hatch.build.targets.wheel.force-include]
+"docs/design.md" = "subagent_executor/docs/design.md"

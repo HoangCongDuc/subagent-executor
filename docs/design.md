@@ -293,6 +293,7 @@ In P4 and P5, "the runner" is the backend code in `runner.py`. It runs inside th
 
 ### P4.1 Session lifecycle
 
+- The runner passes the `claude` found on `PATH` as `cli_path`, so executors run the same Claude Code version as the user's own sessions. If `PATH` has no `claude`, the SDK uses its bundled binary.
 - Each turn opens one `ClaudeSDKClient` in streaming mode. Steering (P2.7) needs streaming mode.
 - On the first turn, the runner saves the `session_id` from the init message.
 - On later turns, the runner passes `resume=session_id`.
@@ -449,6 +450,7 @@ Each backend ships its own helper, named `subagent-executor-<backend>-helper` (P
 - The `claude` backend ships `backends/claude/agents/helper.md`, in Claude Code agent format. Its agent name is `subagent-executor-claude-helper`.
 - The `claude` backend ships a separate command, `subagent-executor-claude-helper "problem"`.
 - Claude Code looks for agent files only in `.claude/agents/` and `~/.claude/agents/`. So the command reads `backends/claude/agents/helper.md`, converts it to JSON, and passes it inline. It runs `claude -p --permission-mode auto --agents '<json>' --agent subagent-executor-claude-helper`.
+- The command runs the `claude` that ships with the SDK, so the helper works when the `claude` on `PATH` is broken. If the SDK has no such file, it runs the `claude` on `PATH`.
 - Why inline: installation copies nothing into the user's `~/.claude`, and the helper stays inside the tool's own folder.
 - `subagent-executor-claude-helper` does not import the runner code of `subagent-executor`, so it works when `subagent-executor` is broken.
 - Any orchestrator that has a shell can call `subagent-executor-claude-helper`.
@@ -471,6 +473,7 @@ Why: the helper must work when `subagent-executor` or the SDK is broken.
 
 - The CLI is installed with `uv tool install -e .`, so the `subagent-executor` and `subex` commands exist in every shell, together with the helper command `subagent-executor-claude-helper`.
 - The core and the backends ship in one Python package. The `claude` backend lives in `subagent_executor/backends/claude/` and holds its own helper agent file (P1, P6.3).
+- The wheel includes this design doc as `subagent_executor/docs/design.md`, so the helper can read it in an installed copy (P6.3).
 - `subagent_executor/backends/__init__.py` holds no code, and the backend tables live in `backends/registry.py`. So importing the helper loads neither the runner nor the SDK.
 - The Claude Code adapter is a plugin that holds only the skill (P1). It lives in `adapters/claude-code/`: `.claude-plugin/plugin.json` and `skills/subagent-executor/SKILL.md`.
 - The Antigravity adapter has the same shape. It lives in `adapters/antigravity/`: `plugin.json` and `skills/subagent-executor/SKILL.md`. It is installed with `agy plugin install adapters/antigravity`.

@@ -2,6 +2,8 @@
 
 import asyncio
 import json
+import os
+import shutil
 import warnings
 from collections.abc import AsyncIterator, Coroutine
 from dataclasses import dataclass, field, fields, is_dataclass
@@ -264,6 +266,7 @@ def build_options(
     if record.agent:
         extra_args["agent"] = record.agent
     return ClaudeAgentOptions(
+        cli_path=claude_path(),
         system_prompt={"type": "preset", "preset": "claude_code", "append": system_append},
         setting_sources=["user", "project", "local"],
         permission_mode="auto",
@@ -279,6 +282,13 @@ def build_options(
         can_use_tool=deny_call,
         agents=user_agent_definitions(),
     )
+
+
+def claude_path() -> str | None:
+    """Return the `claude` on PATH, or None (the SDK's bundled binary) if there is none or SUBEX_CLAUDE=bundled."""
+    if os.environ.get("SUBEX_CLAUDE") == "bundled":
+        return None
+    return shutil.which("claude")
 
 
 def build_env(scratch: Path, exec_id: str | None = None, bash_max_ms: int | None = None) -> dict[str, str]:

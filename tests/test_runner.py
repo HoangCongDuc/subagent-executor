@@ -37,6 +37,14 @@ def test_options(tmp_path: Path):
     assert {"Bash(subex:*)", "Bash(subagent-executor:*)", "Bash(subagent-executor-claude-helper:*)"} <= set(opts.disallowed_tools)
 
 
+def test_claude_path(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(runner.shutil, "which", lambda name: f"/bin/{name}")
+    monkeypatch.delenv("SUBEX_CLAUDE", raising=False)
+    assert runner.claude_path() == "/bin/claude"
+    monkeypatch.setenv("SUBEX_CLAUDE", "bundled")
+    assert runner.claude_path() is None
+
+
 def test_options_agent_allow_and_marker(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
     (tmp_path / "home" / ".claude" / "agents").mkdir(parents=True)

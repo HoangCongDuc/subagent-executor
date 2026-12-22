@@ -17,6 +17,14 @@ The orchestrator calls you when `subex` misbehaves.
 - Claude Agent SDK source: {sdk_dir}
 - Agent SDK docs: https://code.claude.com/docs/en/agent-sdk/python
 
+## Known failure: Claude Code and SDK mismatch
+
+Executors run the `claude` on `PATH`, not the binary that ships with the SDK (`{sdk_dir}/_bundled/claude`).
+After an update of `claude`, the installed SDK may not work with it. Compare the two versions with `--version`.
+
+- Workaround: `export SUBEX_CLAUDE=bundled` makes executors use the SDK's binary. It must be set for every `subex` command, not only `spawn`.
+- Fix: update the SDK.
+
 ## Task
 
 1. Read the problem that the orchestrator gives you.

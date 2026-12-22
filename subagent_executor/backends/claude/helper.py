@@ -33,9 +33,22 @@ def sdk_dir() -> Path | None:
     return Path(spec.origin).parent if spec and spec.origin else None
 
 
+def design_doc() -> Path:
+    """Return the design doc inside an installed package, or the one in the repo for an editable install."""
+    packaged = PACKAGE_DIR / "docs" / "design.md"
+    return packaged if packaged.is_file() else PACKAGE_DIR.parent / "docs" / "design.md"
+
+
+def claude_path() -> str:
+    """Return the SDK's bundled `claude`, so the helper works when the one on PATH is broken; else use PATH."""
+    sdk = sdk_dir()
+    bundled = sdk / "_bundled" / "claude" if sdk else None
+    return str(bundled) if bundled and bundled.is_file() else "claude"
+
+
 def placeholders() -> dict[str, str]:
     return {
-        "design_doc": str(PACKAGE_DIR.parent / "docs" / "design.md"),
+        "design_doc": str(design_doc()),
         "source_dir": str(PACKAGE_DIR),
         "state_root": str(state_root()),
         "config_dir": str(Path.home() / ".config" / "subagent-executor"),
@@ -58,7 +71,7 @@ def agents_json() -> str:
 
 def build_command(problem: str, resume: str | None) -> list[str]:
     cmd = [
-        "claude", "-p", "--permission-mode", "auto",
+        claude_path(), "-p", "--permission-mode", "auto",
         "--agents", agents_json(), "--agent", AGENT_NAME,
         "--add-dir", str(PACKAGE_DIR), "--add-dir", str(state_root()),
         "--output-format", "json",
